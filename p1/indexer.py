@@ -1,0 +1,238 @@
+"""IoC P1 çekirdeği: mantıksal chunking + kalıcı ChromaDB indeksi + artımlı diff."""
+import ast
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import chromadb
+
+EMBEDDING_MODEL = "all-MiniLM-L6-v2 (chromadb default ONNX)"  # yerel; ilk indirmeden sonra offline
+LLM_MODEL = "qwen2.5:3b"  # Ollama üzerinden lokal; gerçek kullanım P2'de, dashboard'da gösterilir
+
+SKIP_DIRS = {"node_modules", ".git", "dist", "build", "venv", ".venv", "__pycache__",
+             ".chromadb", ".pytest_cache", ".mypy_cache", ".idea", ".vscode", "target"}
+BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".pdf", ".zip",
+              ".gz", ".tgz", ".tar", ".rar", ".7z", ".so", ".dylib", ".dll", ".exe", ".bin",
+              ".pyc", ".class", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4",
+              ".mov", ".avi", ".sqlite", ".db", ".onnx", ".safetensors", ".gguf"}
+CONFIG_EXT = {".yml", ".yaml", ".toml", ".ini", ".cfg", ".json"}
+# ponytail: tek geniş regex fallback; diller yüksek Doverolde yakalar, yeterli
+CODE_HEADER_RE = re.compile(r"^\s*((?:async\s+)?def\s|class\s|fn\s|function\s|public\s|static\s|export\s)")
+
+
+def sha16(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def python_chunks(text: str):
+    """AST bazlı: fonksiyon/sınıf başına 1 chunk (dekoratörler dahil) + modül başı chunk."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return regex_chunks(text, ".py")
+    lines = text.splitlines()
+    blocks = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            deco = getattr(node, "decorator_list", [])
+            start = min([d.lineno for d in deco] + [node.lineno])
+            kind = "class" if isinstance(node, ast.ClassDef) else "function"
+            blocks.append((start, node.end_lineno, kind))
+    blocks.sort()
+    chunks = []
+    pos = 0
+    for start, end, kind in blocks:
+        if start - 1 > pos:
+            header = "\n".join(lines[pos:start - 1])
+            if header.strip():
+                chunks.append(("module", pos + 1, start - 1, header))
+        chunks.append((kind, start, end, "\n".join(lines[start - 1:end])))
+        pos = end
+    rest = "\n".join(lines[pos:])
+    if rest.strip():
+        chunks.append(("module", pos + 1, len(lines), rest))
+    return chunks
+
+
+def regex_chunks(text: str, ext: str):
+    """Fallback: config top-level blokları / fonksiyon-sınıf header'ları / boş satır paragrafları."""
+    lines = text.splitlines()
+    if ext in CONFIG_EXT:
+        top = [i for i, l in enumerate(lines) if l.strip() and not l[0].isspace()]
+        if not top:
+            return []
+        starts = top + [len(lines)]
+        return [("config", top[i] + 1, starts[i + 1],
+                 "\n".join(lines[top[i]:starts[i + 1]])) for i in range(len(top))]
+    headers = [i for i, l in enumerate(lines) if CODE_HEADER_RE.match(l)]
+    if not headers:
+        out, pos = [], 0
+        while pos < len(lines):
+            if not lines[pos].strip():
+                pos += 1
+                continue
+            j = pos
+            while j < len(lines) and lines[j].strip():
+                j += 1
+            out.append(("block", pos + 1, j, "\n".join(lines[pos:j])))
+            pos = j
+        return out
+    out = []
+    if headers[0] > 0:
+        pre = "\n".join(lines[:headers[0]])
+        if pre.strip():
+            out.append(("module", 1, headers[0], pre))
+    for k, i in enumerate(headers):
+        nxt = headers[k + 1] if k + 1 < len(headers) else len(lines)
+        out.append(("function", i + 1, nxt, "\n".join(lines[i:nxt])))
+    return out
+
+
+def chunk_text(text: str, ext: str):
+    if ext == ".py":
+        return python_chunks(text)
+    return regex_chunks(text, ext)
+
+
+def is_binary(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return b"\0" in f.read(4096)
+    except OSError:
+        return True
+
+
+def find_files(target: Path):
+    for root, dirs, names in os.walk(target):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+        for n in sorted(names):
+            p = Path(root) / n
+            if p.name.startswith(".") or p.name.endswith(".ioc.tmp"):
+                continue
+            if p.suffix.lower() in BINARY_EXT:
+                continue
+            if is_binary(p):
+                continue
+            yield p
+
+
+class IndexService:
+    """Kalıcı indeks; her güncelleme dosya-başına artımlı (chunk hash + dosya hash)."""
+
+    def __init__(self, target, db_path=None):
+        self.target = Path(target).resolve()
+        self.db_path = Path(db_path or os.environ.get("IOC_DB_PATH")
+                            or self.target.parent / ".chromadb").resolve()
+        self.db_path.mkdir(parents=True, exist_ok=True)
+        # .chromadb her koşulda indeks dışı: hedefin içinde olsa bile klasör hariç tutulur
+        SKIP_DIRS.add(self.db_path.name)
+        self.client = chromadb.PersistentClient(path=str(self.db_path))
+        self.col = self.client.get_or_create_collection("ioc", metadata={"hnsw:space": "cosine"})
+        self.state_path = self.db_path / "state.json"
+        self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+        self.events = deque(maxlen=200)
+        self.event_version = 0
+        self.dirty = threading.Event()
+
+    def log(self, kind, path, detail=""):
+        self.event_version += 1
+        self.events.append({"t": time.strftime("%H:%M:%S"), "kind": kind,
+                            "path": path, "detail": detail})
+
+    def sync_file(self, rel: str, path: Path) -> bool:
+        old = self.state.get(rel)
+        data = path.read_bytes()
+        h = sha16(data)
+        if old and old.get("hash") == h:
+            return False  # içerik birebir aynı → dokunma
+        text = data.decode("utf-8", "replace")
+        chunks = chunk_text(text, path.suffix.lower())
+        self.col.delete(where={"path": rel})
+        if chunks:
+            self.col.add(
+                ids=[f"{rel}:{i}" for i in range(len(chunks))],
+                documents=[c[3] for c in chunks],
+                metadatas=[{"path": rel, "kind": c[0], "start": c[1], "end": c[2],
+                            "hash": sha16(c[3].encode())} for c in chunks])
+        was = (old or {}).get("chunks", 0)
+        self.state[rel] = {"hash": h, "chunks": len(chunks)}
+        if was or chunks:
+            self.log("indexed" if was == 0 else "updated", rel, f"{was} -> {len(chunks)} chunk")
+        return True
+
+    def update_diff(self) -> list:
+        """Tek artımlı geçir: yalnız değişen/glenen dosyalar; silinen dosyanın chunk'ları DB'den düşer.
+        ponytail: tam tarama O(repo) her tur — demo ölçeğinde sorun değil, büyük repoda hash ön-sütunlama gerekir."""
+        files = list(find_files(self.target))
+        seen = set()
+        changed = []
+        for p in files:
+            rel = str(p.relative_to(self.target))
+            seen.add(rel)
+            if self.sync_file(rel, p):
+                changed.append(rel)
+        for rel in sorted(set(self.state) - seen):
+            self.col.delete(where={"path": rel})
+            del self.state[rel]
+            self.log("deleted", rel, "removed from index")
+            changed.append(f"- {rel}")
+        if changed:
+            self.state_path.write_text(json.dumps(self.state, indent=1, ensure_ascii=False))
+        return changed
+
+    def status(self) -> dict:
+        files = [{"path": r, "chunks": v["chunks"]}
+                 for r, v in sorted(self.state.items()) if v.get("chunks")]
+        return {
+            "target": str(self.target),
+            "chunks": self.col.count(),
+            "files": files,
+            "embedding_model": EMBEDDING_MODEL,
+            "llm_model": LLM_MODEL,
+            "events": list(self.events)[-50:][::-1],
+        }
+
+    def watch(self, poll_seconds: float = 10.0):
+        """İzleme döngüsü: fs event'i sinyalinde anında, aksi halde periyodik tarama.
+        polling fallback aynı döngüde: Docker bind-mount event düşse bile hash-diff yakalar."""
+        self.update_diff()
+
+        def loop():
+            while True:
+                self.dirty.wait(poll_seconds)  # event ya da timeout → her iki yoldan da diff
+                self.dirty.clear()
+                try:
+                    self.update_diff()
+                except Exception as exc:  # poller asla ölmesin
+                    self.log("error", "(watcher)", str(exc))
+
+        t = threading.Thread(target=loop, daemon=True, name="ioc-watcher")
+        t.start()
+        return t
+
+
+def start_observer(target: Path, nudge):
+    """watchdog: fs event'lerini anında nudge'a çevirir. Yoksa saf polling devam eder."""
+    try:
+        from watchdog.observers import Observer
+        from watchdog.events import FileSystemEventHandler
+    except ImportError:
+        return None
+    import logging
+    logging.getLogger("watchdog").setLevel(logging.ERROR)
+
+    class Nudge(FileSystemEventHandler):
+        def on_any_event(self, event):
+            if not getattr(event, "is_directory", False):
+                nudge()
+
+    obs = Observer(timeout=1)
+    obs.schedule(Nudge(), str(target), recursive=True)
+    obs.daemon = True
+    obs.start()
+    return obs

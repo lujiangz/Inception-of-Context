@@ -1,0 +1,7 @@
+chromadb>=1.0
+watchdog
+fastapi
+uvicorn
+rank_bm25
+httpx
+pyyaml
