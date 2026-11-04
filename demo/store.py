@@ -4,7 +4,6 @@ import json
 DEFAULTS = {"tasks": {}, "next_id": 1}
 TITLE_HELP = "usage: python app.py [list|add <title>|done <id>]"
 
-
 class TaskStore:
     """Küçük bellek-içi görev deposu, json kalıcılığı ile."""
 
@@ -59,6 +58,4 @@ class TaskStore:
     def todo_ids(self) -> list:
         """Görev idsini bir listeye dönüştürün."""
         return list(self.tasks.keys())
-
-    def mehmet(self):
-        return
+    
