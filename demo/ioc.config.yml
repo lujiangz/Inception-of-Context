@@ -1,0 +1,4 @@
+# IoC validatör komutu (P3 patch döngüsünde kullanılır; demo uzantısı seçimidir)
+validate: python -m py_compile {files}
+skip:
+  - tasks.json

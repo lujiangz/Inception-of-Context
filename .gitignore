@@ -1,0 +1,26 @@
+# İNDİRİLEN MODEL AĞIRLIKLARI / EMBEDDING ARŞİVLERSİ / DOLU INDEKS — ASLA COMMIT'E GİRMEZ
+.chromadb/
+.chromadb-docker/
+*.chroma/
+chroma/
+.ollama/
+ollama/
+models/
+*.gguf
+*.safetensors
+*.onnx
+*.bin
+
+# sanal ortamlar / cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+
+# çalışma zamanı kalıntıları
+demo/tasks.json
+*.ioc.tmp
+.DS_Store
+node_modules/
