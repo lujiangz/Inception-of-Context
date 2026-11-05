@@ -95,9 +95,11 @@ def retrieve(svc, intent: str, k: int):
 
 # --------------------------- deterministik çözücü ---------------------------
 PRESENCE_Q = re.compile(r"\b(var ?m[ıi]|varmi|exists?|is there|bulunuyor|isimli)\b", re.I)
-LISTING_Q = re.compile(r"\b(hangi|which|what|neler|listele|list)\b[^\b]*"
-                       r"\b(fonksiyon|function|metod|method|sınıf|sinif|class|classes)",
-                       re.I | re.S)
+LISTING_Q = re.compile(
+    r"(?:\b(?:hangi|which|what|neler|listele|list)\b.*"
+    r"\b(?:fonksiyon|function|metod|metot|method|sınıf|sinif|class|classes)"
+    r"|\b(?:fonksiyon|function|metod|metot|method|sınıf|sinif|class|classes)\w*\b.*"
+    r"\b(?:listele|list)\b)", re.I | re.S)
 FILE_MENTION = re.compile(r"\b[\w\-./\\]+\.\w+\b")
 PRESENCE_TR = re.compile(r"[çğıöşü]|var ?m[ıi]|hangi", re.I)
 
@@ -110,9 +112,7 @@ def _file_matches(path: str, asked: str) -> bool:
 
 
 def resolve_deterministic(svc, query: str, file: str | None = None):
-    """İki el-chakana soru şekli model OLMADAN cevaplanır:
-      A) "X adında fonksiyon var mı?"  → sembol tablosu lookup
-      B) "hangi dosyada hangi fonksiyonlar var?" → dosya-başına sembol listesi
+    """Var/yok ve genel/dosya bazlı listeleme soruları model OLMADAN çözülür.
     None dönerse soru RAG'a (retrieve-then-generate) gider."""
     syms = build_symbols(svc)
     low = query.lower()
@@ -120,23 +120,25 @@ def resolve_deterministic(svc, query: str, file: str | None = None):
 
     mf = FILE_MENTION.search(query)
     mfile = file or (mf.group(0) if mf else None)
-    if LISTING_Q.search(low) and mfile:
+    if LISTING_Q.search(low):
         hits = {}
         for n, locs in syms.items():
-            matched = [l for l in locs if _file_matches(l["path"], mfile)]
+            matched = [l for l in locs if not mfile or _file_matches(l["path"], mfile)]
             if matched:
                 hits[n] = matched
         flat = [dict(l, name=n) for n, locs in hits.items() for l in locs]
         if hits:
             parts = []
             for n, locs in sorted(hits.items()):
-                parts.append(n + " (" + locs[0]["path"] + ":" + str(locs[0]["start"]) + ")")
+                for loc in locs:
+                    parts.append(n + " (" + loc["path"] + ":" + str(loc["start"]) + ")")
             joined = " · ".join(parts)
-            ans = (f"{mfile} dosyasında şu tanımlar var: {joined}" if tr
-                   else f"Definitions in {mfile}: {joined}")
+            ans = (f"{mfile + ' dosyasında' if mfile else 'İndeksli kodda'} şu tanımlar var: {joined}"
+                   if tr else f"Definitions in {mfile or 'indexed code'}: {joined}")
         else:
-            ans = (f"{mfile} dosyasında indekslenmiş fonksiyon/sınıf doğrudan bulunmuyor."
-                   if tr else f"No indexed functions/classes found in {mfile}.")
+            ans = (f"{mfile + ' dosyasında' if mfile else 'İndeksli kodda'} "
+                   "fonksiyon/sınıf doğrudan bulunmuyor." if tr
+                   else f"No indexed functions/classes found in {mfile or 'indexed code'}.")
         return {"answer": ans, "sources": flat, "used_model": False, "resolution": "symbol-table"}
 
     if PRESENCE_Q.search(low):
