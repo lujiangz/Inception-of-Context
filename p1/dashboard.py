@@ -131,6 +131,7 @@ function render(st){
   const tile=(k,v)=>'<div class="stat"><span class="muted">'+k+'</span><b>'+v+'</b></div>';
   document.getElementById('stats').innerHTML =
     tile('indexed chunks', st.chunks) + tile('files', st.files.length) +
+    tile('target', st.target) +
     tile('embedding', st.embedding_model.split(' ')[0]) + tile('LLM', st.llm_model);
   document.getElementById('files').innerHTML = st.files.map(x =>
     '<tr><td>'+x.path+'</td><td class="num">'+x.chunks+'</td></tr>').join('');

@@ -39,12 +39,12 @@ def main():
         c = TestClient(app)
 
         r = c.get("/status")
-        assert r.status_code == 200 and r.json()["chunks"] == 5, r.json()  # calc 3 + yml 2
+        assert r.status_code == 200 and r.json()["chunks"] == 6, r.json()  # calc 4 + yml 2
         assert c.get("/api/status").status_code == 200  # takma ad
 
         r = c.get("/files")
         assert {f["path"]: f["chunks"] for f in r.json()["files"]} == \
-            {"calc.py": 3, "config/settings.yml": 2}
+            {"calc.py": 4, "config/settings.yml": 2}
 
         r = c.get("/file", params={"path": "calc.py"})
         assert "def add" in r.json()["content"]
@@ -52,9 +52,9 @@ def main():
 
         r = c.get("/chunks", params={"size": 3})
         j = r.json()
-        assert j["total"] == 5 and len(j["chunks"]) == 3 and j["has_more"]
+        assert j["total"] == 6 and len(j["chunks"]) == 3 and j["has_more"]
         r = c.get("/chunks", params={"size": 3, "page": 2})
-        assert len(r.json()["chunks"]) == 2 and not r.json()["has_more"]
+        assert len(r.json()["chunks"]) == 3 and not r.json()["has_more"]
 
         r = c.post("/context", json={"intent": "adds two numbers", "k": 2})
         res = r.json()["results"]
@@ -127,9 +127,9 @@ def main():
         before = c.get("/status").json()["chunks"]
         r = c.post("/reindex")
         assert r.status_code == 200 and r.json()["reindexed"] is True, r.json()
-        assert r.json()["chunks"] == before == 5
+        assert r.json()["chunks"] == before == 6
         files_after = {f["path"]: f["chunks"] for f in c.get("/files").json()["files"]}
-        assert files_after == {"calc.py": 3, "config/settings.yml": 2}
+        assert files_after == {"calc.py": 4, "config/settings.yml": 2}
         r = c.post("/api/reindex")  # takma ad
         assert r.status_code == 200 and r.json()["chunks"] == before
 

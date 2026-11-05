@@ -4,7 +4,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from indexer import IndexService
+from indexer import IndexService, watched_path
 
 PY = '''import os
 
@@ -42,9 +42,9 @@ def main():
 
         st = svc.status()
         per = {f["path"]: f["chunks"] for f in st["files"]}
-        # calc.py: module + add + Calc + sub ; yml: 2 config bloğu ; md: 2 paragraf
-        assert per == {"calc.py": 4, "config/settings.yml": 2, "notes.md": 2}, per
-        assert st["chunks"] == 8, st["chunks"]
+        # calc.py: module + add + Calc + run metodu + sub ; yml: 2 ; md: 2
+        assert per == {"calc.py": 5, "config/settings.yml": 2, "notes.md": 2}, per
+        assert st["chunks"] == 9, st["chunks"]
 
         # değişiklik yok → hiçbir şey yeniden gömülmez
         (target / "calc.py").touch()
@@ -54,12 +54,15 @@ def main():
         (target / "calc.py").write_text(PY + "\ndef mul(a, b):\n    return a * b\n")
         assert svc.update_diff() == ["calc.py"]
         per = {f["path"]: f["chunks"] for f in svc.status()["files"]}
-        assert per == {"calc.py": 5, "config/settings.yml": 2, "notes.md": 2}, per
+        assert per == {"calc.py": 6, "config/settings.yml": 2, "notes.md": 2}, per
 
         # retrieval: "adds two numbers" sorgusu add chunk'ını döndürmeli
         q = svc.col.query(query_texts=["adds two numbers"],
                           n_results=3, where={"kind": "function"})
         assert any("def add" in d for d in q["documents"][0]), q["documents"][0]
+        rows = svc.col.get(where={"path": "calc.py"}, include=["documents", "metadatas"])
+        assert any(d.lstrip().startswith("def run") and m["start"] == 11
+                   for d, m in zip(rows["documents"], rows["metadatas"])), rows
 
         # dosya silinmesi → chunk'ları DB'den silinir
         (target / "config" / "settings.yml").unlink()
@@ -71,6 +74,13 @@ def main():
         # chunk hash + satır aralığı metadata'da duruyor
         meta = svc.col.get(where={"kind": "class"})["metadatas"][0]
         assert meta["path"] == "calc.py" and meta["start"] and meta["end"] and meta["hash"]
+
+        # watcher, indeks dışı dizinlerdeki olayları taramaya dönüştürmez
+        assert watched_path(target, target / "calc.py")
+        assert not watched_path(target, target / ".git" / "config")
+        assert not watched_path(target, target / "node_modules" / "pkg" / "index.js")
+        assert not watched_path(target, target / ".hidden" / "x.py")
+        assert not watched_path(target, target / "calc.py.ioc.tmp")
 
         print("OK - all indexer checks passed")
     finally:
