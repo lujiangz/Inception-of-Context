@@ -137,6 +137,7 @@ def main():
         write(target / "a" / "util.py", "def alpha():\n    return 'a'\n")
         write(target / "b" / "util.py", "def beta():\n    return 'b'\n")
         write(target / "script.js", "function greet(name) {\n  return `Hello ${name}`;\n}\n")
+        write(target / "test.py", "def mehmet():\n    print('hello world')\n")
         svc.update_diff()
         r = c.post("/ask", json={"intent": "a/util.py dosyasında hangi fonksiyonlar var?"})
         assert r.json()["used_model"] is False and "alpha" in r.json()["answer"]
@@ -148,6 +149,12 @@ def main():
         assert r.json()["used_model"] is False and r.json()["sources"][0]["path"] == "a/util.py"
         r = c.post("/ask", json={"intent": "greet fonksiyonu var mı?"})
         assert r.json()["used_model"] is False and "script.js" in r.json()["answer"], r.json()
+        r = c.post("/ask", json={"intent": "tüm fonksiyonları listele"})
+        j = r.json()
+        assert j["used_model"] is False and j["resolution"] == "symbol-table", j
+        for name in ("add", "run", "sub", "alpha", "beta", "greet", "mehmet"):
+            assert name in j["answer"], j["answer"]
+        assert any(s["path"] == "test.py" and s["name"] == "mehmet" for s in j["sources"]), j
 
         print("OK - all P2 API checks passed")
     finally:
