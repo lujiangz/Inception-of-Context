@@ -22,7 +22,8 @@ BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".pdf", 
               ".mov", ".avi", ".sqlite", ".db", ".onnx", ".safetensors", ".gguf"}
 CONFIG_EXT = {".yml", ".yaml", ".toml", ".ini", ".cfg", ".json"}
 # ponytail: tek geniş regex fallback; diller yüksek Doverolde yakalar, yeterli
-CODE_HEADER_RE = re.compile(r"^\s*((?:async\s+)?def\s|class\s|fn\s|function\s|public\s|static\s|export\s)")
+CODE_HEADER_RE = re.compile(
+    r"^\s*((?:async\s+)?def\s|class\s|fn\s|func\s|function\s|public\s|static\s|export\s)")
 
 
 def sha16(data: bytes) -> str:
@@ -30,7 +31,7 @@ def sha16(data: bytes) -> str:
 
 
 def python_chunks(text: str):
-    """AST bazlı: fonksiyon/sınıf başına 1 chunk (dekoratörler dahil) + modül başı chunk."""
+    """AST bazlı: fonksiyon/sınıf/metot chunk'ları (dekoratörler dahil) + modül chunk'ı."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -56,7 +57,15 @@ def python_chunks(text: str):
     rest = "\n".join(lines[pos:])
     if rest.strip():
         chunks.append(("module", pos + 1, len(lines), rest))
-    return chunks
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for method in node.body:
+                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    deco = [d.lineno for d in method.decorator_list]
+                    start = min(deco + [method.lineno])
+                    chunks.append(("function", start, method.end_lineno,
+                                   "\n".join(lines[start - 1:method.end_lineno])))
+    return sorted(chunks, key=lambda c: (c[1], c[2]))
 
 
 def regex_chunks(text: str, ext: str):
@@ -141,8 +150,11 @@ class IndexService:
 
     def log(self, kind, path, detail=""):
         self.event_version += 1
-        self.events.append({"t": time.strftime("%H:%M:%S"), "kind": kind,
-                            "path": path, "detail": detail})
+        self.events.append({"id": self.event_version, "t": time.strftime("%H:%M:%S"),
+                            "kind": kind, "path": path, "detail": detail})
+
+    def events_since(self, last: int) -> list:
+        return [e for e in self.events if e["id"] > last]
 
     def sync_file(self, rel: str, path: Path) -> bool:
         old = self.state.get(rel)
@@ -216,6 +228,15 @@ class IndexService:
         return t
 
 
+def watched_path(target: Path, path) -> bool:
+    try:
+        rel = Path(path).relative_to(target)
+    except ValueError:
+        return False
+    return not any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts) \
+        and not rel.name.endswith(".ioc.tmp")
+
+
 def start_observer(target: Path, nudge):
     """watchdog: fs event'lerini anında nudge'a çevirir. Yoksa saf polling devam eder."""
     try:
@@ -228,7 +249,12 @@ def start_observer(target: Path, nudge):
 
     class Nudge(FileSystemEventHandler):
         def on_any_event(self, event):
-            if not getattr(event, "is_directory", False):
+            if getattr(event, "is_directory", False):
+                return
+            paths = [event.src_path]
+            if hasattr(event, "dest_path"):
+                paths.append(event.dest_path)
+            if any(watched_path(target, p) for p in paths):
                 nudge()
 
     obs = Observer(timeout=1)

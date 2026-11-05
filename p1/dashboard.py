@@ -131,6 +131,7 @@ function render(st){
   const tile=(k,v)=>'<div class="stat"><span class="muted">'+k+'</span><b>'+v+'</b></div>';
   document.getElementById('stats').innerHTML =
     tile('indexed chunks', st.chunks) + tile('files', st.files.length) +
+    tile('target', st.target) +
     tile('embedding', st.embedding_model.split(' ')[0]) + tile('LLM', st.llm_model);
   document.getElementById('files').innerHTML = st.files.map(x =>
     '<tr><td>'+x.path+'</td><td class="num">'+x.chunks+'</td></tr>').join('');
@@ -252,12 +253,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             last = 0
             while True:
-                evs = list(svc.events)
-                if len(evs) > last:
-                    for e in evs[last:]:
+                evs = svc.events_since(last)
+                if evs:
+                    for e in evs:
                         self.wfile.write(f"data: {json.dumps(e)}\n\n".encode())
                     self.wfile.flush()
-                    last = len(evs)
+                    last = evs[-1]["id"]
                 time.sleep(0.4)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass

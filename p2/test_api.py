@@ -3,6 +3,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import api as p2api
 from fastapi.testclient import TestClient
@@ -38,12 +39,12 @@ def main():
         c = TestClient(app)
 
         r = c.get("/status")
-        assert r.status_code == 200 and r.json()["chunks"] == 5, r.json()  # calc 3 + yml 2
+        assert r.status_code == 200 and r.json()["chunks"] == 6, r.json()  # calc 4 + yml 2
         assert c.get("/api/status").status_code == 200  # takma ad
 
         r = c.get("/files")
         assert {f["path"]: f["chunks"] for f in r.json()["files"]} == \
-            {"calc.py": 3, "config/settings.yml": 2}
+            {"calc.py": 4, "config/settings.yml": 2}
 
         r = c.get("/file", params={"path": "calc.py"})
         assert "def add" in r.json()["content"]
@@ -51,15 +52,29 @@ def main():
 
         r = c.get("/chunks", params={"size": 3})
         j = r.json()
-        assert j["total"] == 5 and len(j["chunks"]) == 3 and j["has_more"]
+        assert j["total"] == 6 and len(j["chunks"]) == 3 and j["has_more"]
         r = c.get("/chunks", params={"size": 3, "page": 2})
-        assert len(r.json()["chunks"]) == 2 and not r.json()["has_more"]
+        assert len(r.json()["chunks"]) == 3 and not r.json()["has_more"]
 
         r = c.post("/context", json={"intent": "adds two numbers", "k": 2})
         res = r.json()["results"]
         assert len(res) == 2 and "bm25" in res[0] and "similarity" in res[0]
         sims = [x["similarity"] for x in res]
         assert sims == sorted(sims, reverse=True), sims  # benzerlik sırası
+
+        # BM25 ile 21. sıradan eklenen adayın da gerçek similarity'si korunur
+        class FakeCollection:
+            def get(self, include):
+                return {"ids": [f"c{i}" for i in range(21)],
+                        "documents": ["ordinary words"] * 20 + ["needle_unique"],
+                        "metadatas": [{"path": f"f{i}.py", "kind": "block", "start": 1, "end": 1}
+                                      for i in range(21)]}
+            def query(self, query_texts, n_results):
+                assert n_results == 21
+                return {"ids": [[f"c{i}" for i in range(21)]],
+                        "distances": [[0.9] * 20 + [0.25]]}
+        ranked = p2api.retrieve(SimpleNamespace(col=FakeCollection()), "needle_unique", 1)
+        assert ranked[0]["path"] == "f20.py" and ranked[0]["similarity"] == 0.75, ranked
 
         # deterministik A: mevcut sembol → model YOK
         calls = []
@@ -101,16 +116,38 @@ def main():
         # SSE
         with c.stream("GET", "/events") as resp:
             assert resp.status_code == 200
+        first = svc.event_version
+        for n in range(205):
+            svc.log("indexed", f"event-{n}.py")
+        batch = svc.events_since(first + 199)
+        assert len(svc.events) == 200 and len(batch) == 6
+        assert [e["id"] for e in batch] == list(range(first + 200, first + 206))
 
         # bonus /reindex: koleksiyon boşaltıp sıfırdan; chunk sayısı korunur
         before = c.get("/status").json()["chunks"]
         r = c.post("/reindex")
         assert r.status_code == 200 and r.json()["reindexed"] is True, r.json()
-        assert r.json()["chunks"] == before == 5
+        assert r.json()["chunks"] == before == 6
         files_after = {f["path"]: f["chunks"] for f in c.get("/files").json()["files"]}
-        assert files_after == {"calc.py": 3, "config/settings.yml": 2}
+        assert files_after == {"calc.py": 4, "config/settings.yml": 2}
         r = c.post("/api/reindex")  # takma ad
         assert r.status_code == 200 and r.json()["chunks"] == before
+
+        # aynı isimli dosyalar karışmaz; dosya kapsamlı var/yok soruları da deterministiktir
+        write(target / "a" / "util.py", "def alpha():\n    return 'a'\n")
+        write(target / "b" / "util.py", "def beta():\n    return 'b'\n")
+        write(target / "script.js", "function greet(name) {\n  return `Hello ${name}`;\n}\n")
+        svc.update_diff()
+        r = c.post("/ask", json={"intent": "a/util.py dosyasında hangi fonksiyonlar var?"})
+        assert r.json()["used_model"] is False and "alpha" in r.json()["answer"]
+        assert "beta" not in r.json()["answer"], r.json()
+        r = c.post("/ask", json={"intent": "a/util.py dosyasında beta fonksiyonu var mı?"})
+        assert r.json()["used_model"] is False and "yok" in r.json()["answer"].lower(), r.json()
+        assert r.json()["sources"] == []
+        r = c.post("/ask", json={"intent": "alpha fonksiyonu var mı?", "file": "a/util.py"})
+        assert r.json()["used_model"] is False and r.json()["sources"][0]["path"] == "a/util.py"
+        r = c.post("/ask", json={"intent": "greet fonksiyonu var mı?"})
+        assert r.json()["used_model"] is False and "script.js" in r.json()["answer"], r.json()
 
         print("OK - all P2 API checks passed")
     finally:
