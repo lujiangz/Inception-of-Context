@@ -9,8 +9,11 @@ import json
 import os
 import re
 import shlex
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -90,6 +93,8 @@ def sanity_check(svc, patch: dict) -> str | None:
             return f"geçersiz op: {op!r}"
         if not path or not _inside_target(svc, path):
             return f"hedef dışı/geçersiz yol: {path!r}"
+        if Path(path).as_posix() == "ioc.config.yml":
+            return "ioc.config.yml patch ile değiştirilemez"
         content = f.get("content")
         if op != "delete" and (not isinstance(content, str) or content.strip().lower() in NULLISH):
             return f"{path}: içerik 'None'/'null'/boş olamaz"
@@ -122,8 +127,8 @@ def sanity_check(svc, patch: dict) -> str | None:
             stubs = _stub_defs(content)
             if stubs:
                 return f"{path}: stub gövde tanımı yasak ({', '.join(stubs)})"
-            if old and len(content) < 0.4 * len(old):
-                return f"{path}: dosya %60'tan fazla küçültülmez"
+        if old and len(content) < 0.4 * len(old):
+            return f"{path}: dosya %60'tan fazla küçültülmez"
     return None
 
 
@@ -142,18 +147,45 @@ def snapshot_files(svc, patch: dict) -> dict:
     return snap
 
 
+def snapshot_target(svc):
+    """Validatör artıkları ve izinler dahil hedefin tamamını geçici dizinde sakla."""
+    # ponytail: tam ağaç kopyası demo ölçeğinde; büyük hedeflerde manifest tabanlı snapshot gerekir.
+    tmp = tempfile.TemporaryDirectory(prefix="ioc-rollback-")
+    backup = Path(tmp.name) / "target"
+    try:
+        shutil.copytree(svc.target, backup, symlinks=True)
+    except Exception:
+        tmp.cleanup()
+        raise
+    return tmp, backup
+
+
+def _new_tmp(path: Path, data: bytes) -> Path:
+    """Önceden yerleştirilmiş symlink'i takip etmeyen güvenli geçici dosya."""
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".ioc.tmp", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        if path.exists():
+            os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
 def apply_patch(svc, patch: dict):
-    """Atomik: create/modify önce *.ioc.tmp'e yazılır; tüm tmp'ler hazırsa os.replace."""
+    """Atomik: create/modify önce benzersiz tmp'lere yazılır, sonra os.replace."""
     tmps = []
     try:
         for f in patch["files"]:
             p = svc.target / f["path"]
             if f["op"] in ("create", "modify"):
-                tmp = p.with_name(p.name + ".ioc.tmp")
-                tmp.write_text(f["content"], encoding="utf-8")
-                tmps.append((tmp, p))
-            else:
-                p.unlink()
+                tmps.append((_new_tmp(p, f["content"].encode("utf-8")), p))
+        for f in patch["files"]:
+            if f["op"] == "delete":
+                (svc.target / f["path"]).unlink()
         for tmp, dest in tmps:
             os.replace(tmp, dest)  # aynı diskte atomik
     finally:
@@ -162,22 +194,26 @@ def apply_patch(svc, patch: dict):
     svc.update_diff()
 
 
-def rollback(svc, snap: dict):
-    for rel, data in snap.items():
-        p = svc.target / rel
-        if data is None:
-            p.unlink(missing_ok=True)
-        elif p.is_file():
-            tmp = p.with_name(p.name + ".ioc.tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, p)
-        else:
-            tmp = p.with_name(p.name + ".ioc.tmp")
-            tmp.write_bytes(data)
-            p.write_bytes(data)  # silinmiş dosya geri gelir (replace hedefi yok)
-            tmp.unlink(missing_ok=True)
+def rollback(svc, backup: Path):
+    """Validatörün eklediği dosyaları sil; içerikleri ve izinleri snapshot'tan geri koy."""
+    for root, dirs, files in os.walk(svc.target, topdown=False, followlinks=False):
+        for name in dirs + files:
+            p = Path(root) / name
+            original = backup / p.relative_to(svc.target)
+            if p.is_symlink() or original.is_symlink():
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    shutil.rmtree(p)
+            elif not original.exists():
+                if p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    shutil.rmtree(p)
+    shutil.copytree(backup, svc.target, symlinks=True, dirs_exist_ok=True)
+    shutil.copystat(backup, svc.target)
     svc.update_diff()
-    svc.log("rollback", "(patch-loop)", f"{len(snap)} dosya eski durumuna döndü")
+    svc.log("rollback", "(patch-loop)", "hedef dizin eski durumuna döndü")
 
 
 # ----------------------------------------------------------------- validate
@@ -185,29 +221,39 @@ def load_validator(svc):
     cfg = svc.target / "ioc.config.yml"
     if not cfg.is_file():
         return None, "ioc.config.yml bulunamadı"
-    data = yaml.safe_load(cfg.read_text()) or {}
+    try:
+        data = yaml.safe_load(cfg.read_text()) or {}
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        return None, f"ioc.config.yml okunamadı: {exc}"
+    if not isinstance(data, dict):
+        return None, "ioc.config.yml bir obje içermeli"
     cmd = data.get("validate")
     if not cmd or not isinstance(cmd, str):
         return None, "ioc.config.yml'de 'validate' anahtarı yok"
     return cmd, None
 
 
-def validate(svc, patch: dict):
-    cmd, err = load_validator(svc)
-    if err:
-        return False, err
+def validate(svc, patch: dict, cmd: str | None = None):
+    if cmd is None:
+        cmd, err = load_validator(svc)
+        if err:
+            return False, err
     rel = [f["path"] for f in patch["files"] if f["op"] != "delete"]
-    if not rel:
-        return True, "valide edilecek dosya yok"
-    cmd2 = cmd.replace("{files}", " ".join(shlex.quote(p) for p in rel))
-    tokens = shlex.split(cmd2)
-    if tokens and tokens[0] in ("python", "python3"):  # peer aynı ortamda çalışabilsin: mevcut interpreter
-        tokens[0] = sys.executable
+    if not rel and "{files}" in cmd:
+        rel = [f["path"] for f in svc.status()["files"] if f["path"].endswith(".py")]
     try:
+        cmd2 = cmd.replace("{files}", " ".join(shlex.quote(p) for p in rel))
+        tokens = shlex.split(cmd2)
+        if not tokens:
+            return False, "validator komutu boş"
+        if tokens[0] in ("python", "python3"):  # aynı ortam: mevcut interpreter
+            tokens[0] = sys.executable
         r = subprocess.run(tokens, cwd=svc.target, capture_output=True,
                            text=True, timeout=VALIDATE_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, f"validator {VALIDATE_TIMEOUT}s'de bitmedi"
+    except (OSError, ValueError) as exc:
+        return False, f"validator çalıştırılamadı: {exc}"
     out = (r.stdout + r.stderr).strip()[-2000:]
     return r.returncode == 0, out or f"validator rc={r.returncode}"
 
@@ -337,62 +383,79 @@ def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER) -> dict:
     """Zorunlu akış: üret → sanity → atomik apply → validate → (başarısızsa) rollback.
     Bonus (dry-run/reindex/visual-diff) bonus/ içinde; çekirdek guarded hook ile değişir."""
     attempts = []
-    snap = {}
-    for i in range(1, max_iter + 1):
-        t0 = time.time()
-        a = {"n": i, "generation": {"ok": False}, "sanity": None,
-             "apply": None, "validation": None, "rolled_back": False}
-        try:
-            patch = generate(svc, intent,
-                             [x.get("error", "") for x in attempts if x.get("error")])
-            a["generation"] = {"ok": True, "patch": patch, "summary": patch.get("summary")}
-        except Exception as exc:
-            a["error"] = f"üretim hatası: {exc}"
-            a["ms"] = round((time.time() - t0) * 1000)
-            attempts.append(a)
-            continue
+    diff_snap = {}
+    tmp, backup = snapshot_target(svc)
+    try:
+        for i in range(1, max_iter + 1):
+            t0 = time.time()
+            a = {"n": i, "generation": {"ok": False}, "sanity": None,
+                 "apply": None, "validation": None, "rolled_back": False}
+            try:
+                patch = generate(svc, intent,
+                                 [x.get("error", "") for x in attempts if x.get("error")])
+                a["generation"] = {"ok": True, "patch": patch, "summary": patch.get("summary")}
+            except Exception as exc:
+                a["error"] = f"üretim hatası: {exc}"
+                a["ms"] = round((time.time() - t0) * 1000)
+                attempts.append(a)
+                continue
 
-        reason = sanity_check(svc, patch)
-        if reason:
-            a["sanity"] = {"ok": False, "reason": reason}
-            a["error"] = f"sanity: {reason}"
-            a["ms"] = round((time.time() - t0) * 1000)
-            attempts.append(a)
-            continue
-        a["sanity"] = {"ok": True}
+            reason = sanity_check(svc, patch)
+            if reason:
+                a["sanity"] = {"ok": False, "reason": reason}
+                a["error"] = f"sanity: {reason}"
+                a["ms"] = round((time.time() - t0) * 1000)
+                attempts.append(a)
+                continue
+            a["sanity"] = {"ok": True}
 
-        snap.update({r: v for r, v in snapshot_files(svc, patch).items() if r not in snap})
-        try:
-            apply_patch(svc, patch)
-            a["apply"] = {"ok": True}
-        except Exception as exc:
-            a["apply"] = {"ok": False, "error": str(exc)}
-            a["error"] = f"apply hatası: {exc}"
-            rollback(svc, snap)
+            # Komut apply'dan önce sabitlenir; patch kendi validatörünü değiştiremez.
+            cmd, config_error = load_validator(svc)
+            if config_error:
+                a["validation"] = {"ok": False, "output": config_error}
+                a["error"] = f"validation: {config_error}"
+                a["ms"] = round((time.time() - t0) * 1000)
+                attempts.append(a)
+                continue
+
+            diff_snap.update({r: v for r, v in snapshot_files(svc, patch).items()
+                              if r not in diff_snap})
+            try:
+                apply_patch(svc, patch)
+                a["apply"] = {"ok": True}
+            except Exception as exc:
+                a["apply"] = {"ok": False, "error": str(exc)}
+                a["error"] = f"apply hatası: {exc}"
+                rollback(svc, backup)
+                a["rolled_back"] = True
+                a["ms"] = round((time.time() - t0) * 1000)
+                attempts.append(a)
+                continue
+
+            try:
+                ok, out = validate(svc, patch, cmd)
+            except Exception as exc:  # her validatör hatası rollback yolundan geçer
+                ok, out = False, f"validator hatası: {exc}"
+            a["validation"] = {"ok": ok, "output": out}
+            if ok:
+                a["ms"] = round((time.time() - t0) * 1000)
+                attempts.append(a)
+                res = {"intent": intent, "status": "applied", "model": PATCH_MODEL,
+                       "attempts": attempts, "final_patch": patch}
+                try:  # bonus/diffwork varsa applied yanıta visual-diff verisi eklenir
+                    from bonus.diffwork import attach_diffs
+                    attach_diffs(res, svc, patch, diff_snap)
+                except ImportError:
+                    pass
+                return res
+            a["error"] = f"validation rc!=0: {out[:300]}"
+            rollback(svc, backup)
             a["rolled_back"] = True
             a["ms"] = round((time.time() - t0) * 1000)
             attempts.append(a)
-            continue
 
-        ok, out = validate(svc, patch)
-        a["validation"] = {"ok": ok, "output": out}
-        if ok:
-            a["ms"] = round((time.time() - t0) * 1000)
-            attempts.append(a)
-            res = {"intent": intent, "status": "applied", "model": PATCH_MODEL,
-                   "attempts": attempts, "final_patch": patch}
-            try:  # bonus/diffwork varsa applied yanıta visual-diff verisi eklenir
-                from bonus.diffwork import attach_diffs
-                attach_diffs(res, svc, patch, snap)
-            except ImportError:
-                pass
-            return res
-        a["error"] = f"validation rc!=0: {out[:300]}"
-        rollback(svc, snap)
-        a["rolled_back"] = True
-        a["ms"] = round((time.time() - t0) * 1000)
-        attempts.append(a)
-
-    rollback(svc, snap)  # final garanti: birebir eski hedef
-    return {"intent": intent, "status": "rolled_back", "model": PATCH_MODEL,
-            "attempts": attempts, "final_patch": None}
+        rollback(svc, backup)  # final garanti: birebir eski hedef
+        return {"intent": intent, "status": "rolled_back", "model": PATCH_MODEL,
+                "attempts": attempts, "final_patch": None}
+    finally:
+        tmp.cleanup()

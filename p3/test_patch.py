@@ -2,6 +2,7 @@
 import hashlib
 import json
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -40,6 +41,7 @@ def ctx(tmp: Path):
     target = tmp / "src"
     write(target / "store.py", GOOD_STORE)
     write(target / "app.py", "from store import TaskStore\nprint(TaskStore()())\n")
+    write(target / "notes.json", '{"title": "' + ("uzun not " * 20) + '"}\n')
     write(target / "ioc.config.yml", "validate: python -m py_compile {files}\n")
     svc = IndexService(target, tmp / ".chromadb")
     svc.update_diff()
@@ -66,6 +68,11 @@ def main():
             ("shrink", {"summary": "s", "files": [
                 {"path": "store.py", "op": "modify",
                  "content": "import json\nfrom pathlib import Path\n# kısa\n"}]}, "küçült"),
+            ("json-shrink", {"summary": "s", "files": [
+                {"path": "notes.json", "op": "modify", "content": "{}\n"}]}, "küçült"),
+            ("validator-tamper", {"summary": "s", "files": [
+                {"path": "ioc.config.yml", "op": "modify", "content": "validate: 'true'\n"}]},
+             "değiştirilemez"),
             ("yol", {"summary": "s", "files": [
                 {"path": "../kaçak", "op": "create", "content": "a=1\n"}]}, "yol"),
             ("op", {"summary": "s", "files": [
@@ -112,6 +119,64 @@ def main():
         assert not list(svc.target.rglob("*.ioc.tmp")), "tmp kalıntısı kaldı"
         assert any("validation" in (a.get("error") or "") for a in r["attempts"])
 
+        # ---- 3b) patch kendi validatörünü değiştiremez
+        original_store = (svc.target / "store.py").read_text()
+        original_config = (svc.target / "ioc.config.yml").read_text()
+        pl.generate = lambda svc_, i, h: {"summary": "kontrolü atla", "files": [
+            {"path": "store.py", "op": "modify", "content": "syntax error ("},
+            {"path": "ioc.config.yml", "op": "modify", "content": "validate: 'true'\n"}]}
+        r = pl.run_patch_loop(svc, "validatörü atla", max_iter=1)
+        assert r["status"] == "rolled_back" and not r["attempts"][0]["sanity"]["ok"]
+        assert (svc.target / "store.py").read_text() == original_store
+        assert (svc.target / "ioc.config.yml").read_text() == original_config
+
+        # ---- 3c) bozuk YAML, eksik komut ve PermissionError rollback'i bozamaz
+        pl.generate = lambda svc_, i, h: {"summary": "x", "files": [
+            {"path": "store.py", "op": "modify", "content": original_store + "# deneme\n"}]}
+        write(svc.target / "ioc.config.yml", "validate: [\n")
+        r = pl.run_patch_loop(svc, "bozuk yaml", max_iter=1)
+        assert r["status"] == "rolled_back" and not r["attempts"][0]["validation"]["ok"]
+        assert (svc.target / "store.py").read_text() == original_store
+        write(svc.target / "ioc.config.yml", "validate: ioc-validator-olmayan-komut {files}\n")
+        r = pl.run_patch_loop(svc, "komut yok", max_iter=1)
+        assert r["status"] == "rolled_back" and r["attempts"][0]["rolled_back"]
+        assert "çalıştırılamadı" in r["attempts"][0]["validation"]["output"]
+        assert (svc.target / "store.py").read_text() == original_store
+        real_run = pl.subprocess.run
+        def denied(*args, **kwargs):
+            raise PermissionError("izin yok")
+        pl.subprocess.run = denied
+        try:
+            r = pl.run_patch_loop(svc, "izin yok", max_iter=1)
+        finally:
+            pl.subprocess.run = real_run
+        assert r["status"] == "rolled_back" and r["attempts"][0]["rolled_back"]
+        assert (svc.target / "store.py").read_text() == original_store
+
+        # ---- 3d) validatör artıkları ve dosya izinleri de geri alınır
+        write(svc.target / "validator.py",
+              "import os\nfrom pathlib import Path\n"
+              "Path('__pycache__').mkdir(exist_ok=True)\n"
+              "Path('__pycache__/validator-artifact.pyc').write_bytes(b'x')\n"
+              "os.chmod('app.py', 0o600)\nraise SystemExit(1)\n")
+        write(svc.target / "ioc.config.yml", "validate: python validator.py {files}\n")
+        app_mode = stat.S_IMODE((svc.target / "app.py").stat().st_mode)
+        r = pl.run_patch_loop(svc, "artık bırak", max_iter=1)
+        assert r["status"] == "rolled_back"
+        assert not (svc.target / "__pycache__/validator-artifact.pyc").exists()
+        assert stat.S_IMODE((svc.target / "app.py").stat().st_mode) == app_mode
+        assert (svc.target / "store.py").read_text() == original_store
+
+        # ---- 3e) önceden konan .ioc.tmp symlink'i hedef dışını ezemez
+        write(svc.target / "ioc.config.yml", "validate: python -m py_compile {files}\n")
+        outside = tmp / "outside.txt"
+        outside.write_text("korunmalı")
+        (svc.target / "store.py.ioc.tmp").symlink_to(outside)
+        pl.generate = lambda svc_, i, h: {"summary": "x", "files": [
+            {"path": "store.py", "op": "modify", "content": original_store + "# güvenli\n"}]}
+        r = pl.run_patch_loop(svc, "symlink", max_iter=1)
+        assert r["status"] == "applied" and outside.read_text() == "korunmalı"
+
         # ---- 4) create başarılı + delete op (atomik) ve index güncelleniyor
         write(svc.target / "ioc.config.yml", "validate: python -m py_compile {files}\n")
         pl.generate = lambda svc, intent, h: {"summary": "yardımcı ekle", "files": [
@@ -122,6 +187,13 @@ def main():
         assert any(f["path"] == "misc.py" for f in svc.status()["files"]), "index güncel değil"
         pl.generate = lambda svc, intent, h: {"summary": "yardımcı sil", "files": [
             {"path": "misc.py", "op": "delete", "content": ""}]}
+        write(svc.target / "ioc.config.yml",
+              'validate: python -c "import sys; sys.exit(7)" {files}\n')
+        failed_delete = pl.run_patch_loop(svc, "yardımcı sil", max_iter=1)
+        assert failed_delete["status"] == "rolled_back", failed_delete
+        assert (svc.target / "misc.py").exists(), "delete-only validasyonsuz uygulandı"
+        assert failed_delete["attempts"][0]["validation"]["ok"] is False
+        write(svc.target / "ioc.config.yml", "validate: python -m py_compile {files}\n")
         svcAgain = pl.run_patch_loop(svc, "yardımcı sil")
         assert svcAgain["status"] == "applied"
         assert not (svc.target / "misc.py").exists()
