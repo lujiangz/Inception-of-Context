@@ -12,7 +12,7 @@ Inception-of-Context/
 ├── p1/   indeksleme + senkron + dashboard (Overview)        → index.py · indexer.py · dashboard.py
 ├── p2/   FastAPI Architect API + RAG + BM25 re-rank         → api.py · server.py · test_api.py
 ├── p3/   patch döngüsü (üret/sanity/apply/validate/rollback) → patch_loop.py · test_patch.py
-├── bonus/  bonus kaynak kodu (reindex/dry-run/diff) + test   → reindex.py · dryrun.py · diffwork.py · test_bonus.py
+├── bonus/  uygulanmış bonuslar + test ([kapsam](bonus/README.md)) → reindex.py · dryrun.py · diffwork.py · test_bonus.py
 ├── demo/   sistemin hedefi demo uygulama + ioc.config.yml
 └──  docker-compose.yml · Makefile · README.md · .gitignore
 ```
@@ -107,7 +107,7 @@ Volume adlarını görmek: `docker volume ls | grep ollama` (ad, klasör adında
 | Sadece P2 | `make api` → Ask & Retrieve sekmesi | :8000 (Tab 3'e dokunma) |
 | Sadece P3 | `make patch` | CLI'da tek intent, sunucusuz |
 | Sadece bonus | `make test-bonus` (Ollama'sız); canlı: `POST /reindex`, `POST /patch {"dry_run":true}` | bağımsız modül testi |
-| Tüm sistem | `make api` | :8000 — 3 sekme + bonuslar |
+| Tüm sistem | `make api` | :8000 — 3 sekme + [uygulanmış bonuslar](bonus/README.md) |
 | Docker (izole) | `make up` | :8050 |
 
 Test: `make test` (hepsi) · `make test-p1` · `make test-p2` · `make test-p3` · `make test-bonus`.

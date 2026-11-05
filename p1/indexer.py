@@ -31,7 +31,7 @@ def sha16(data: bytes) -> str:
 
 
 def python_chunks(text: str):
-    """AST bazlı: fonksiyon/sınıf başına 1 chunk (dekoratörler dahil) + modül başı chunk."""
+    """AST bazlı: fonksiyon/sınıf/metot chunk'ları (dekoratörler dahil) + modül chunk'ı."""
     try:
         tree = ast.parse(text)
     except SyntaxError:

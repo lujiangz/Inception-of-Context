@@ -2,7 +2,7 @@
 Patch YAPISAL JSON'dır (asla free-text/diff):
     {"summary": str, "files": [{"path": str, "op": "create|modify|delete", "content": str}]}
 Apply atomiktir: her dosya önce `*.ioc.tmp`'ye yazılır, hepsi hazır olunca `os.replace`.
-Rollback döngü başındaki hedefi **birebir** geri koyar (her dokunulan dosyanın snapshot'u alınır).
+Rollback döngü başındaki hedefi **birebir** geri koyar (hedef ağacın tam snapshot'u alınır).
 """
 import ast
 import json
