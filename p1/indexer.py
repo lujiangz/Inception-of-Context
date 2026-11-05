@@ -141,8 +141,11 @@ class IndexService:
 
     def log(self, kind, path, detail=""):
         self.event_version += 1
-        self.events.append({"t": time.strftime("%H:%M:%S"), "kind": kind,
-                            "path": path, "detail": detail})
+        self.events.append({"id": self.event_version, "t": time.strftime("%H:%M:%S"),
+                            "kind": kind, "path": path, "detail": detail})
+
+    def events_since(self, last: int) -> list:
+        return [e for e in self.events if e["id"] > last]
 
     def sync_file(self, rel: str, path: Path) -> bool:
         old = self.state.get(rel)

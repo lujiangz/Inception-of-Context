@@ -23,10 +23,17 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")  # compose
 ASK_TIMEOUT = 300.0
 
 DEF_RE = re.compile(r"^\s*(?:(?:async\s+)?def\s+(\w+)|class\s+(\w+))")
+NON_PY_DEF_RE = re.compile(
+    r"^\s*(?:(?:export|default|public|private|protected|static|final|abstract|async|pub)\s+)*"
+    r"(?:(?:function|fn)\s+(\w+)|func\s+(?:\([^)]*\)\s*)?(\w+))")
+TYPED_DEF_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|final|abstract|override|suspend)\s+)+"
+    r"(?:[\w$<>\[\],.?]+\s+)+(\w+)\s*\(")
 STOPWORDS = {"a", "an", "the", "of", "in", "is", "are", "does", "do", "there", "named",
              "called", "function", "functions", "fonksiyon", "fonksiyonu", "metod",
              "method", "class", "sınıf", "sinif", "var", "mi", "mı", "bir", "adında",
-             "isimli", "adli", "diye", "ne", "kac", "kaç"}
+              "isimli", "adli", "diye", "ne", "kac", "kaç", "dosyada", "dosyasında",
+              "içinde", "içerisinde", "için"}
 
 
 def _corpus(svc):
@@ -40,15 +47,17 @@ def build_symbols(svc):
     İsim soruları modelden ÖNCE burada çözülür (halüsinasyon koruması)."""
     syms = {}
     for _, (doc, meta) in _corpus(svc).items():
-        if meta.get("kind") not in ("function", "class"):
-            continue
         for n, line in enumerate(doc.splitlines()):
             m = DEF_RE.match(line)
+            is_class = bool(m and m.group(2))
+            if not m:
+                m = NON_PY_DEF_RE.match(line) or TYPED_DEF_RE.match(line)
             if m:
-                name = m.group(1) or m.group(2)
-                syms.setdefault(name, []).append(
-                    {"path": meta["path"], "kind": "class" if m.group(2) else "function",
-                     "start": meta["start"] + n, "end": meta["start"] + n})
+                name = next(g for g in m.groups() if g)
+                loc = {"path": meta["path"], "kind": "class" if is_class else "function",
+                       "start": meta["start"] + n, "end": meta["start"] + n}
+                if loc not in syms.setdefault(name, []):
+                    syms[name].append(loc)
     return syms
 
 
@@ -60,12 +69,13 @@ def retrieve(svc, intent: str, k: int):
     if not corpus:
         return []
     k = max(1, min(int(k), 20))
-    q = svc.col.query(query_texts=[intent], n_results=min(len(corpus), max(4 * k, 20)))
-    cand = q["ids"][0]
-    sim = {i: 1.0 - d for i, d in zip(cand, q["distances"][0])}
+    limit = min(len(corpus), max(4 * k, 20))
+    q = svc.col.query(query_texts=[intent], n_results=len(corpus))
+    cand = q["ids"][0][:limit]
+    sim = {i: 1.0 - d for i, d in zip(q["ids"][0], q["distances"][0])}
     toks = re.findall(r"\w+", intent.lower())
     extra = [i for i, (doc, _) in corpus.items()
-             if i not in sim and any(t in doc.lower() for t in toks)]
+             if i not in cand and any(t in doc.lower() for t in toks)]
     pool = list(dict.fromkeys(cand + extra[:100]))
     texts = [corpus[i][0] for i in pool]
     metas = [corpus[i][1] for i in pool]
@@ -92,6 +102,13 @@ FILE_MENTION = re.compile(r"\b[\w\-./\\]+\.\w+\b")
 PRESENCE_TR = re.compile(r"[çğıöşü]|var ?m[ıi]|hangi", re.I)
 
 
+def _file_matches(path: str, asked: str) -> bool:
+    path = path.replace("\\", "/")
+    asked = asked.replace("\\", "/")
+    asked = asked[2:] if asked.startswith("./") else asked
+    return path == asked or ("/" not in asked and Path(path).name == asked)
+
+
 def resolve_deterministic(svc, query: str, file: str | None = None):
     """İki el-chakana soru şekli model OLMADAN cevaplanır:
       A) "X adında fonksiyon var mı?"  → sembol tablosu lookup
@@ -99,44 +116,51 @@ def resolve_deterministic(svc, query: str, file: str | None = None):
     None dönerse soru RAG'a (retrieve-then-generate) gider."""
     syms = build_symbols(svc)
     low = query.lower()
+    tr = bool(PRESENCE_TR.search(low))
 
     mf = FILE_MENTION.search(query)
     mfile = file or (mf.group(0) if mf else None)
     if LISTING_Q.search(low) and mfile:
-        name = Path(mfile).name
-        hits = {n: locs for n, locs in syms.items()
-                if any(l["path"].endswith(name) for l in locs)}
+        hits = {}
+        for n, locs in syms.items():
+            matched = [l for l in locs if _file_matches(l["path"], mfile)]
+            if matched:
+                hits[n] = matched
         flat = [dict(l, name=n) for n, locs in hits.items() for l in locs]
-        tr = bool(PRESENCE_TR.search(low))
         if hits:
             parts = []
             for n, locs in sorted(hits.items()):
                 parts.append(n + " (" + locs[0]["path"] + ":" + str(locs[0]["start"]) + ")")
             joined = " · ".join(parts)
-            ans = (f"{name} dosyasında şu tanımlar var: {joined}" if tr
-                   else f"Definitions in {name}: {joined}")
+            ans = (f"{mfile} dosyasında şu tanımlar var: {joined}" if tr
+                   else f"Definitions in {mfile}: {joined}")
         else:
-            ans = (f"{name} dosyasında indekslenmiş fonksiyon/sınıf doğruca bulunmuyor."
-                   if tr else f"No indexed functions/classes found in {name}.")
+            ans = (f"{mfile} dosyasında indekslenmiş fonksiyon/sınıf doğrudan bulunmuyor."
+                   if tr else f"No indexed functions/classes found in {mfile}.")
         return {"answer": ans, "sources": flat, "used_model": False, "resolution": "symbol-table"}
 
-    if PRESENCE_Q.search(low) and not mfile:
-        tokens = re.findall(r"\w+", query)
+    if PRESENCE_Q.search(low):
+        symbol_query = FILE_MENTION.sub(" ", query) if mfile else query
+        tokens = re.findall(r"\w+", symbol_query)
         for t in tokens:
             if t in syms:
-                locs = syms[t]
-                parts = [l["path"] + ":" + str(l["start"]) for l in locs]
-                tr = bool(PRESENCE_TR.search(low))
-                ans = (f"Evet, `{t}` indeksli kodda tanımlı: {', '.join(parts)}" if tr
-                       else f"Yes, `{t}` is defined in the indexed code: {', '.join(parts)}")
-                return {"answer": ans, "sources": [dict(l, name=t) for l in locs],
-                        "used_model": False, "resolution": "symbol-table"}
-        asked = [t for t in tokens
-                 if t.lower() not in STOPWORDS and t.lower() not in syms]
-        name = asked[0] if asked else "?"
-        tr = bool(PRESENCE_TR.search(low))
-        ans = (f"Hayır — indekslenen dosyaların hiçbirinde `{name}` adında fonksiyon/sınıf yok."
-               if tr else f"No — no function/class named `{name}` exists in the indexed files.")
+                locs = [l for l in syms[t] if not mfile or _file_matches(l["path"], mfile)]
+                if locs:
+                    parts = [l["path"] + ":" + str(l["start"]) for l in locs]
+                    ans = (f"Evet, `{t}` tanımlı: {', '.join(parts)}" if tr
+                           else f"Yes, `{t}` is defined: {', '.join(parts)}")
+                    return {"answer": ans, "sources": [dict(l, name=t) for l in locs],
+                            "used_model": False, "resolution": "symbol-table"}
+                name = t
+                break
+        else:
+            asked = [t for t in tokens
+                     if t.lower() not in STOPWORDS and t.lower() not in syms]
+            name = asked[0] if asked else "?"
+        scope = (f"`{mfile}` dosyasında" if tr else f"in `{mfile}`") if mfile else \
+            ("indekslenen dosyalarda" if tr else "in the indexed files")
+        ans = (f"Hayır — {scope} `{name}` adında fonksiyon/sınıf yok." if tr
+               else f"No — no function/class named `{name}` exists {scope}.")
         return {"answer": ans, "sources": [], "used_model": False, "resolution": "symbol-table"}
     return None
 
@@ -247,11 +271,11 @@ def build_app(svc: IndexService) -> FastAPI:
         def gen():
             last = 0
             while True:
-                evs = list(svc.events)
-                if len(evs) > last:
-                    for e in evs[last:]:
+                evs = svc.events_since(last)
+                if evs:
+                    for e in evs:
                         yield "data: " + json.dumps(e) + "\n\n"
-                    last = len(evs)
+                    last = evs[-1]["id"]
                 time.sleep(0.4)
         return StreamingResponse(gen(), media_type="text/event-stream")
 
