@@ -1,11 +1,11 @@
 services:
-  ollama: # lokal LLM (P2'de kullanılır; ağırlıklar named volume'da, repo'ya yazılmaz)
+  ollama: # lokal LLM (P2+P3'te kullanılır; ağırlıklar named volume'da, repo'ya yazılmaz)
     image: ollama/ollama
     ports: ["11435:11434"] # host:11435 — native Ollama 11434'i tuttuğu için çakışmasın
     volumes: ["ollama:/root/.ollama"]
 
-  ioc: # Architect API + RAG + dashboard (P2), watcher ile aynı süreçte
-    image: python:3.11-slim
+  ioc: # Architect API + RAG + Patch + dashboard, watcher ile aynı süreçte
+    build: .
     working_dir: /app
     volumes:
       - "./:/app"
@@ -14,8 +14,9 @@ services:
     environment:
       OLLAMA_HOST: http://ollama:11434
       IOC_DB_PATH: /app/.chromadb-docker # container kendi indeks kalıcılığı — host .chromadb ile çakışmasın
+      ANONYMIZED_TELEMETRY: "False"
     depends_on: [ollama]
-    command: sh -c "pip install -r requirements.txt && python p2/server.py demo --port 8050"
+    command: python p2/server.py demo --port 8050
 
 volumes:
   ollama:

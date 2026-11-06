@@ -6,7 +6,6 @@ PYTHON ?= $(if $(VENV_PY),$(VENV_PY),python3)
 
 up: ## ayağa kaldır + ağırlık çekimi (başka bilgisayarda tek komut: make up)
 	docker compose up -d --build
-	@sleep 5
 	$(MAKE) ollama
 	@echo ""
 	@echo "========================================================"
@@ -21,9 +20,10 @@ status: ## container durumu + port sağlık kontrolü
 	@curl -s -m 5 localhost:8050/api/status -o /dev/null -w " API   :8050  → HTTP %{http_code}\n" || true
 	@docker compose exec -T ollama ollama list 2>/dev/null | tail -n +2 | awk '{print " model : "$$1" ("$$2")"}'
 
-ollama: ## container içi ollama'ya ağırlıkları çek (idempotent — varsa hızlı geçer)
-	docker compose exec -T ollama ollama pull qwen2.5:3b
-	docker compose exec -T ollama ollama pull qwen2.5-coder:3b
+ollama: ## container içi ollama'ya ağırlıkları çek (varsa offline da geçer)
+	@for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do docker compose exec -T ollama ollama list >/dev/null 2>&1 && break; sleep 1; done
+	docker compose exec -T ollama sh -c 'ollama list | grep -q "^qwen2.5:3b" || ollama pull qwen2.5:3b'
+	docker compose exec -T ollama sh -c 'ollama list | grep -q "^qwen2.5-coder:3b" || ollama pull qwen2.5-coder:3b'
 
 down: ## sök (volume'lar korunur; tam silme için: docker compose down -v)
 	docker compose down
@@ -37,10 +37,10 @@ index: ## demo hedefini tek geçişte indeksle
 watch: ## demo hedefini canlı izle (yalnız P1)
 	$(PYTHON) p1/index.py demo --watch
 
-dashboard: ## P1: yalnız overview dashboard (http://localhost:8050)
+dashboard: ## P1: Overview + Files dashboard (http://localhost:8050)
 	$(PYTHON) p1/index.py demo --serve
 
-api: ## P2+P3: Architect API + RAG + PATCH + tüm dashboard (http://localhost:8000)
+api: ## P2+P3: Architect API + RAG + PATCH + 4 sekmeli dashboard (http://localhost:8000)
 	$(PYTHON) p2/server.py demo
 
 patch: ## PATCH döngüsünü komut satırından koş (örnek intent)

@@ -9,12 +9,12 @@ cevaplanır; "add a method X" gibi intent'ler yapısal JSON patch'e çevrilip uy
 
 ```
 Inception-of-Context/
-├── p1/   indeksleme + senkron + dashboard (Overview)        → index.py · indexer.py · dashboard.py
+├── p1/   indeksleme + senkron + dashboard (Overview + Files) → index.py · indexer.py · dashboard.py
 ├── p2/   FastAPI Architect API + RAG + BM25 re-rank         → api.py · server.py · test_api.py
 ├── p3/   patch döngüsü (üret/sanity/apply/validate/rollback) → patch_loop.py · test_patch.py
 ├── bonus/  uygulanmış bonuslar + test ([kapsam](bonus/README.md)) → reindex.py · dryrun.py · diffwork.py · test_bonus.py
 ├── demo/   sistemin hedefi demo uygulama + ioc.config.yml
-└──  docker-compose.yml · Makefile · README.md · .gitignore
+└──  Dockerfile · docker-compose.yml · Makefile · README.md · .gitignore
 ```
 
 Bağımlılık sırası (gereksinim gereği): **index → retrieval → patch loop**; P3, P2'nin
@@ -58,7 +58,7 @@ Indirilenler nerede (bir kez iner, sonrasında offline):
 ### Çalıştırma
 
 ```bash
-make api          # http://localhost:8000 — dashboard 3 sekme + PATCH uçları
+make api          # http://localhost:8000 — dashboard 4 sekme + PATCH uçları
 make test         # p1+p2+p3+bonus öz-denetimleri (Ollama GEREKMEZ)
 make patch        # CLI: tek intent koşusu, JSON sonucu yazdır
 ```
@@ -78,8 +78,8 @@ make down         # container'ları siler (volume'lar korunur)
 make down-all     # tam silme: volume'lar da silinir → ağırlıklar yeniden indirilir
 ```
 
-- İlk `make up` ~1-2 dk (pip kurulumu + ONNX indirimi; her ikisi volume cache'de kalır),
-  sonraki açılışlar hızlıdır.
+- İlk `make up` ~1-2 dk (`Dockerfile` imaj kurulumu + ONNX indirimi; imaj ve volume cache'de kalır),
+  sonraki açılışlar hızlıdır ve ağırlıklar indikten sonra tamamen offline çalışır.
 - Tarayıcı: **http://localhost:8050** (lokal koşudaki 8000'den farklı).
 - ioc container ollama'ya iç ağdan `http://ollama:11434` ile bağlanır; host tarafı 11435'te
   yayınlanır (native Ollama 11434'te çalışıyorsa çakışmaz).
@@ -102,12 +102,12 @@ Volume adlarını görmek: `docker volume ls | grep ollama` (ad, klasör adında
 
 | İstek | Komut | Sonuç |
 |---|---|---|
-| Sadece P1 gösterim | `make dashboard` | :8050 (yalnız Overview sekmesi canlı) |
+| Sadece P1 gösterim | `make dashboard` | :8050 (Overview + Files sekmeleri; Q&A ve üretim yok) |
 | Sadece P1 (dashboard'suz) | `make index` · `make watch` | tek geçiş indeks / canlı izleme |
-| Sadece P2 | `make api` → Ask & Retrieve sekmesi | :8000 (Tab 3'e dokunma) |
+| Sadece P2 | `make api` → Ask & Retrieve sekmesi | :8000 |
 | Sadece P3 | `make patch` | CLI'da tek intent, sunucusuz |
 | Sadece bonus | `make test-bonus` (Ollama'sız); canlı: `POST /reindex`, `POST /patch {"dry_run":true}` | bağımsız modül testi |
-| Tüm sistem | `make api` | :8000 — 3 sekme + [uygulanmış bonuslar](bonus/README.md) |
+| Tüm sistem | `make api` | :8000 — 4 sekme + [uygulanmış bonuslar](bonus/README.md) |
 | Docker (izole) | `make up` | :8050 |
 
 Test: `make test` (hepsi) · `make test-p1` · `make test-p2` · `make test-p3` · `make test-bonus`.
@@ -124,7 +124,7 @@ Test: `make test` (hepsi) · `make test-p1` · `make test-p2` · `make test-p3` 
 | `POST /context` | intent → BM25 re-rank'li top-k + similarity |
 | `POST /ask` | RAG; isim soruları deterministik (sembol tablosu — model OLMADAN) |
 | `GET /events` | SSE dosya etkinlik akışı |
-| `POST /patch` | `{"intent"}` → deneme kayıtları + final patch + diff |
+| `POST /patch` | `{"intent", "k", "max_attempts"}` → deneme kayıtları + final patch + diff |
 | `POST /reindex` (bonus) | koleksiyonu sıfırlayıp tam yeniden indeksler |
 
 ## 5) Hızlı doğrulama

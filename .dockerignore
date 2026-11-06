@@ -1,0 +1,16 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+.chromadb
+.chromadb-docker
+*.chroma
+chroma
+.ollama
+ollama
+models
+.pytest_cache
+.mypy_cache
+.DS_Store
+eksikler.md
