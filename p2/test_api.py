@@ -156,6 +156,23 @@ def main():
             assert name in j["answer"], j["answer"]
         assert any(s["path"] == "test.py" and s["name"] == "new_function" for s in j["sources"]), j
 
+        # doğal Türkçe/İngilizce soru kalıpları ve dosya filtresi
+        r = c.post("/ask", json={"intent": "Bu dosyada foo adında bir fonksiyon var mı?", "file": "calc.py"})
+        assert r.json()["used_model"] is False and "`foo`" in r.json()["answer"], r.json()
+        r = c.post("/ask", json={"intent": "Projede foo adlı bir fonksiyon var mı?"})
+        assert r.json()["used_model"] is False and "`foo`" in r.json()["answer"], r.json()
+        r = c.post("/ask", json={"intent": "calc.py dosyasındaki fonksiyonlar nelerdir?"})
+        assert r.json()["used_model"] is False and "add" in r.json()["answer"], r.json()
+        write(target / "list_mod.py", "def list():\n    return []\n")
+        svc.update_diff()
+        r = c.post("/ask", json={"intent": "In the task list, is there a delete_all function?"})
+        assert r.json()["used_model"] is False and "No —" in r.json()["answer"]
+        assert "`delete_all`" in r.json()["answer"], r.json()
+        r = c.post("/ask", json={"intent": "Does demo have a whisper function?"})
+        assert r.json()["used_model"] is False and "`whisper`" in r.json()["answer"], r.json()
+        r = c.post("/context", json={"intent": "return", "k": 5, "file": "a/util.py"})
+        assert all(x["path"] == "a/util.py" for x in r.json()["results"]), r.json()
+
         print("OK - all P2 API checks passed")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

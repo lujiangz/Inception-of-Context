@@ -10,6 +10,8 @@ from collections import deque
 from pathlib import Path
 
 import chromadb
+from chromadb.config import Settings
+import yaml
 
 EMBEDDING_MODEL = "all-MiniLM-L6-v2 (chromadb default ONNX)"  # yerel; ilk indirmeden sonra offline
 LLM_MODEL = "qwen2.5:3b"  # Ollama üzerinden lokal; gerçek kullanım P2'de, dashboard'da gösterilir
@@ -116,12 +118,29 @@ def is_binary(path: Path) -> bool:
         return True
 
 
+def _target_skips(target: Path) -> set:
+    cfg = target / "ioc.config.yml"
+    if not cfg.is_file():
+        return set()
+    try:
+        data = yaml.safe_load(cfg.read_text(encoding="utf-8", errors="replace")) or {}
+    except Exception:
+        return set()
+    if not isinstance(data, dict) or not isinstance(data.get("skip"), list):
+        return set()
+    return {str(x).replace("\\", "/").strip("/") for x in data["skip"] if isinstance(x, str)}
+
+
 def find_files(target: Path):
+    skips = _target_skips(target)
     for root, dirs, names in os.walk(target):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
         for n in sorted(names):
             p = Path(root) / n
+            rel_posix = p.relative_to(target).as_posix()
             if p.name.startswith(".") or p.name.endswith(".ioc.tmp"):
+                continue
+            if rel_posix in skips or p.name in skips:
                 continue
             if p.suffix.lower() in BINARY_EXT:
                 continue
@@ -140,7 +159,9 @@ class IndexService:
         self.db_path.mkdir(parents=True, exist_ok=True)
         # .chromadb her koşulda indeks dışı: hedefin içinde olsa bile klasör hariç tutulur
         SKIP_DIRS.add(self.db_path.name)
-        self.client = chromadb.PersistentClient(path=str(self.db_path))
+        self.lock = threading.RLock()
+        self.client = chromadb.PersistentClient(
+            path=str(self.db_path), settings=Settings(anonymized_telemetry=False))
         self.col = self.client.get_or_create_collection("ioc", metadata={"hnsw:space": "cosine"})
         self.state_path = self.db_path / "state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
@@ -156,53 +177,84 @@ class IndexService:
     def events_since(self, last: int) -> list:
         return [e for e in self.events if e["id"] > last]
 
-    def sync_file(self, rel: str, path: Path) -> bool:
-        old = self.state.get(rel)
-        data = path.read_bytes()
-        h = sha16(data)
-        if old and old.get("hash") == h:
-            return False  # içerik birebir aynı → dokunma
-        text = data.decode("utf-8", "replace")
-        chunks = chunk_text(text, path.suffix.lower())
-        self.col.delete(where={"path": rel})
-        if chunks:
-            self.col.add(
-                ids=[f"{rel}:{i}" for i in range(len(chunks))],
-                documents=[c[3] for c in chunks],
-                metadatas=[{"path": rel, "kind": c[0], "start": c[1], "end": c[2],
-                            "hash": sha16(c[3].encode())} for c in chunks])
-        was = (old or {}).get("chunks", 0)
-        self.state[rel] = {"hash": h, "chunks": len(chunks)}
-        if was or chunks:
-            self.log("indexed" if was == 0 else "updated", rel, f"{was} -> {len(chunks)} chunk")
-        return True
-
-    def update_diff(self) -> list:
-        """Tek artımlı geçir: yalnız değişen/glenen dosyalar; silinen dosyanın chunk'ları DB'den düşer.
-        ponytail: tam tarama O(repo) her tur — demo ölçeğinde sorun değil, büyük repoda hash ön-sütunlama gerekir."""
-        files = list(find_files(self.target))
-        seen = set()
-        changed = []
-        for p in files:
-            rel = str(p.relative_to(self.target))
-            seen.add(rel)
-            if self.sync_file(rel, p):
-                changed.append(rel)
-        for rel in sorted(set(self.state) - seen):
+    def sync_file(self, rel: str, path: Path, silent: bool = False) -> bool:
+        with self.lock:
+            old = self.state.get(rel)
+            data = path.read_bytes()
+            h = sha16(data)
+            if old and old.get("hash") == h:
+                return False  # içerik birebir aynı → dokunma
+            text = data.decode("utf-8", "replace")
+            chunks = chunk_text(text, path.suffix.lower())
             self.col.delete(where={"path": rel})
-            del self.state[rel]
-            self.log("deleted", rel, "removed from index")
-            changed.append(f"- {rel}")
-        if changed:
-            self.state_path.write_text(json.dumps(self.state, indent=1, ensure_ascii=False))
-        return changed
+            if chunks:
+                self.col.add(
+                    ids=[f"{rel}:{i}" for i in range(len(chunks))],
+                    documents=[c[3] for c in chunks],
+                    metadatas=[{"path": rel, "kind": c[0], "start": c[1], "end": c[2],
+                                "hash": sha16(c[3].encode())} for c in chunks])
+            was = (old or {}).get("chunks", 0)
+            self.state[rel] = {"hash": h, "chunks": len(chunks)}
+            if not silent and (was or chunks):
+                self.log("indexed" if was == 0 else "updated", rel,
+                         f"{was} -> {len(chunks)} chunk")
+            return True
+
+    def update_diff(self, silent: bool = False) -> list:
+        """Tek artımlı geçir: yalnız değişen/eklenen dosyalar; silinen dosyanın chunk'ları DB'den düşer.
+        ponytail: tam tarama O(repo) her tur — demo ölçeğinde sorun değil, büyük repoda hash ön-sütunlama gerekir."""
+        with self.lock:
+            files = list(find_files(self.target))
+            seen = set()
+            changed = []
+            for p in files:
+                rel = str(p.relative_to(self.target))
+                seen.add(rel)
+                if self.sync_file(rel, p, silent=silent):
+                    changed.append(rel)
+            for rel in sorted(set(self.state) - seen):
+                self.col.delete(where={"path": rel})
+                del self.state[rel]
+                if not silent:
+                    self.log("deleted", rel, "removed from index")
+                changed.append(f"- {rel}")
+            if changed:
+                self.state_path.write_text(json.dumps(self.state, indent=1, ensure_ascii=False))
+            return changed
+
+    def read_file(self, path: str) -> str:
+        if not path:
+            raise ValueError("geçersiz dosya yolu")
+        p = (self.target / path).resolve()
+        if not str(p).startswith(str(self.target) + os.sep) or not p.is_file():
+            raise ValueError("geçersiz dosya yolu")
+        return p.read_text(encoding="utf-8", errors="replace")
+
+    def list_chunks(self, page: int = 1, size: int = 20, path: str | None = None) -> dict:
+        with self.lock:
+            if path:
+                data = self.col.get(where={"path": path}, include=["documents", "metadatas"])
+            else:
+                data = self.col.get(include=["documents", "metadatas"])
+        rows = sorted(zip(data["ids"], data["documents"], data["metadatas"]),
+                      key=lambda r: (r[2]["path"], r[2]["start"], r[2]["end"]))
+        total = len(rows)
+        start = max(0, (page - 1) * size)
+        sel = rows[start:start + size]
+        return {"total": total, "page": page, "size": size,
+                "has_more": start + size < total,
+                "chunks": [{"id": i, "path": m["path"], "kind": m["kind"],
+                            "start": m["start"], "end": m["end"], "text": d}
+                           for i, d, m in sel]}
 
     def status(self) -> dict:
-        files = [{"path": r, "chunks": v["chunks"]}
-                 for r, v in sorted(self.state.items()) if v.get("chunks")]
+        with self.lock:
+            files = [{"path": r, "chunks": v["chunks"]}
+                     for r, v in sorted(self.state.items()) if v.get("chunks")]
+            count = self.col.count()
         return {
             "target": str(self.target),
-            "chunks": self.col.count(),
+            "chunks": count,
             "files": files,
             "embedding_model": EMBEDDING_MODEL,
             "llm_model": LLM_MODEL,
@@ -233,8 +285,12 @@ def watched_path(target: Path, path) -> bool:
         rel = Path(path).relative_to(target)
     except ValueError:
         return False
-    return not any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts) \
-        and not rel.name.endswith(".ioc.tmp")
+    skips = _target_skips(target)
+    rel_posix = rel.as_posix()
+    return (not any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts)
+            and not rel.name.endswith(".ioc.tmp")
+            and rel.suffix.lower() not in BINARY_EXT
+            and rel_posix not in skips and rel.name not in skips)
 
 
 def start_observer(target: Path, nudge):

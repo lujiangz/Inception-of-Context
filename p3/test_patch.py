@@ -209,6 +209,38 @@ def main():
         assert r["status"] == "rolled_back" and isinstance(r["attempts"][0]["sanity"], dict)
         assert r["attempts"][0]["sanity"]["reason"], "boş patch red gerekli"
 
+        # ---- 6) AST import genişletme, zincirleme validasyon, sessiz reindex ve k/max_attempts
+        expanded = GOOD_STORE.replace("from pathlib import Path",
+                                      "from pathlib import PurePath, Path")
+        assert pl.sanity_check(svc2, {"summary": "s", "files": [
+            {"path": "store.py", "op": "modify", "content": expanded}]}) is None
+        assert pl.sanity_check(svc2, {"summary": "s", "files": [
+            {"path": "ui.js", "op": "create", "content": "function nop() {}\n"}]}) is not None
+        assert pl.sanity_check(svc2, {"summary": "s", "files": [
+            {"path": "a.py", "op": "create", "content": "TAM DOSYA store.py:\nx=1\n"}]}) is not None
+
+        write(svc.target / "ioc.config.yml",
+              'validate: python -m py_compile {files} && python -c "assert 2 + 2 == 4"\n')
+        seen_k = []
+        def gen_with_k(svc_, intent, h, k=8):
+            seen_k.append(k)
+            return {"summary": "json ekle", "files": [
+                {"path": "extra.json", "op": "create", "content": '{"ok": true}\n'}]}
+        pl.generate = gen_with_k
+        ev_before = svc.event_version
+        r = pl.run_patch_loop(svc, "json ekle", max_iter=2, k=4)
+        assert r["status"] == "applied" and seen_k == [4], (r, seen_k)
+        assert svc.event_version == ev_before, "başarılı patch sessiz reindex olmalıydı"
+        assert any(f["path"] == "extra.json" for f in svc.status()["files"])
+
+        write(svc.target / "ioc.config.yml",
+              'validate: python -m py_compile {files} && python -c "raise SystemExit(5)"\n')
+        pl.generate = lambda svc_, intent, h: {"summary": "fail chain", "files": [
+            {"path": "bad_chain.py", "op": "create", "content": "x = 1\n"}]}
+        r = pl.run_patch_loop(svc, "zincir hata", max_iter=2)
+        assert r["status"] == "rolled_back" and len(r["attempts"]) == 2
+        assert not (svc.target / "bad_chain.py").exists()
+
         print("OK - all P3 patch checks passed")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

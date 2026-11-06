@@ -2,21 +2,21 @@
 Watcher ile aynı süreçte yaşar, aynı ChromaDB koleksiyonunu tek klientla paylaşır.
 Uçlar: /status /files /file /chunks /context /ask /events (P1 uyumluluğu için /api/* takma adları da açık).
 """
+import asyncio
 import json
 import os
 import re
 import sys
-import time
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 from rank_bm25 import BM25Okapi
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from p1.dashboard import HTML  # tek dashboard HTML'i; tab 2 (Ask & Retrieve) burada açılır
+from p1.dashboard import HTML  # 4 sekmeli tam dashboard: Overview, Files, Ask & Retrieve, Patch Loop
 from p1.indexer import IndexService, LLM_MODEL
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")  # compose'da: http://ollama:11434
@@ -29,21 +29,39 @@ NON_PY_DEF_RE = re.compile(
 TYPED_DEF_RE = re.compile(
     r"^\s*(?:(?:public|private|protected|static|final|abstract|override|suspend)\s+)+"
     r"(?:[\w$<>\[\],.?]+\s+)+(\w+)\s*\(")
-STOPWORDS = {"a", "an", "the", "of", "in", "is", "are", "does", "do", "there", "named",
-             "called", "function", "functions", "fonksiyon", "fonksiyonu", "metod",
-             "method", "class", "sınıf", "sinif", "var", "mi", "mı", "bir", "adında",
-              "isimli", "adli", "diye", "ne", "kac", "kaç", "dosyada", "dosyasında",
-              "içinde", "içerisinde", "için"}
+STOPWORDS = {
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by", "from",
+    "is", "are", "was", "were", "does", "do", "did", "there", "here", "any", "some",
+    "this", "that", "these", "those", "we", "you", "it", "have", "has", "contain",
+    "contains", "define", "defined", "include", "includes", "exist", "exists",
+    "named", "called", "function", "functions", "method", "methods", "class", "classes",
+    "file", "files", "code", "codebase", "project", "repo", "repository", "indexed",
+    "bu", "şu", "su", "o", "bir", "herhangi", "böyle", "boyle",
+    "fonksiyon", "fonksiyonu", "fonksiyonlar", "metod", "metodu", "metot", "metotlar",
+    "sınıf", "sınıfı", "sinif", "sinifi", "sembol", "tanım", "tanim",
+    "var", "varmi", "mi", "mı", "mu", "mü", "bulunuyor", "bulunan", "mevcut",
+    "adında", "adinda", "adlı", "adli", "isimli", "isminde", "diye", "olarak",
+    "ne", "neler", "nelerdir", "hangi", "hangileri", "kac", "kaç",
+    "dosya", "dosyada", "dosyasında", "dosyasinda", "dosyadaki", "dosyasındaki",
+    "içinde", "icinde", "içerisinde", "için", "icin", "kodda", "kod",
+    "projede", "proje", "indekste", "indeksli", "indekslenen", "hedefte", "hedef",
+    "uygulamada", "sistemde",
+}
 
 
 def _corpus(svc):
-    data = svc.col.get(include=["documents", "metadatas"])
+    lock = getattr(svc, "lock", None)
+    if lock:
+        with lock:
+            data = svc.col.get(include=["documents", "metadatas"])
+    else:
+        data = svc.col.get(include=["documents", "metadatas"])
     return {i: (d, m) for i, d, m in
             zip(data["ids"], data["documents"], data["metadatas"])}
 
 
 def build_symbols(svc):
-    """Deterministik sembol tablosu: fonksiyon/sınıf/metod tanımları → {ad: [konum]}.
+    """Deterministik sembol tablosu: fonksiyon/sınıf/metot tanımları → {ad: [konum]}.
     İsim soruları modelden ÖNCE burada çözülür (halüsinasyon koruması)."""
     syms = {}
     for _, (doc, meta) in _corpus(svc).items():
@@ -61,22 +79,35 @@ def build_symbols(svc):
     return syms
 
 
-def retrieve(svc, intent: str, k: int):
+def _file_matches(path: str, asked: str) -> bool:
+    path = path.replace("\\", "/")
+    asked = asked.replace("\\", "/")
+    asked = asked[2:] if asked.startswith("./") else asked
+    return path == asked or ("/" not in asked and Path(path).name == asked)
+
+
+def retrieve(svc, intent: str, k: int, file: str | None = None):
     """ChromaDB kanonik arama + küçük BM25 re-ranker (in-memory).
     Aday havuzu = chroma top-(4k) + sorgu token'ını birebir içeren tüm chunk'lar
     (identifier aramaları semantik aramada kaybolmasın diye). Seçim BM25, gösterim similarity sırasıyla."""
-    corpus = _corpus(svc)
+    full_corpus = _corpus(svc)
+    if not full_corpus:
+        return []
+    corpus = ({i: v for i, v in full_corpus.items() if _file_matches(v[1]["path"], file)}
+              if file else full_corpus)
     if not corpus:
         return []
     k = max(1, min(int(k), 20))
     limit = min(len(corpus), max(4 * k, 20))
-    q = svc.col.query(query_texts=[intent], n_results=len(corpus))
-    cand = q["ids"][0][:limit]
-    sim = {i: 1.0 - d for i, d in zip(q["ids"][0], q["distances"][0])}
+    q = svc.col.query(query_texts=[intent], n_results=len(full_corpus))
+    cand = [i for i in q["ids"][0] if i in corpus][:limit]
+    sim = {i: 1.0 - d for i, d in zip(q["ids"][0], q["distances"][0]) if i in corpus}
     toks = re.findall(r"\w+", intent.lower())
     extra = [i for i, (doc, _) in corpus.items()
              if i not in cand and any(t in doc.lower() for t in toks)]
     pool = list(dict.fromkeys(cand + extra[:100]))
+    if not pool:
+        return []
     texts = [corpus[i][0] for i in pool]
     metas = [corpus[i][1] for i in pool]
     bow = [re.findall(r"\w+", t.lower()) or ["<empty>"] for t in texts]
@@ -94,21 +125,48 @@ def retrieve(svc, intent: str, k: int):
 
 
 # --------------------------- deterministik çözücü ---------------------------
-PRESENCE_Q = re.compile(r"\b(var ?m[ıi]|varmi|exists?|is there|bulunuyor|isimli)\b", re.I)
+TR_CHARS_RE = re.compile(r"[çğıöşüÇĞİÖŞÜ]")
+TR_WORDS_RE = re.compile(
+    r"\b(var|varmi|hangi|hangileri|neler\w*|listele\w*|dosya\w*|fonksiyon\w*|"
+    r"metot\w*|metod\w*|sinif\w*|adinda|adli|isimli|isminde|bulunuyor|mevcut)\b", re.I)
+PRESENCE_Q = re.compile(
+    r"(?:\b(?:var\s*m[ıi]|varmi|bulunuyor\s*mu|mevcut\s*mu|exists?|is\s+there|are\s+there)\b"
+    r"|\b(?:does|do)\b.*\b(?:have|contain|define|include|exist)\b)", re.I | re.S)
 LISTING_Q = re.compile(
-    r"(?:\b(?:hangi|which|what|neler|listele|list)\b.*"
-    r"\b(?:fonksiyon|function|metod|metot|method|sınıf|sinif|class|classes)"
-    r"|\b(?:fonksiyon|function|metod|metot|method|sınıf|sinif|class|classes)\w*\b.*"
-    r"\b(?:listele|list)\b)", re.I | re.S)
+    r"(?:\b(?:hangi|which|what|neler\w*|hangileri\w*|listele)\b.*"
+    r"\b(?:fonksiyon|function|metod|metot|method|sınıf|sinif|class|classes|sembol|tanım)"
+    r"|\b(?:fonksiyon|function|metod|metot|method|sınıf|sinif|class|classes|sembol|tanım)\w*\b.*"
+    r"\b(?:neler\w*|hangileri\w*|listele\w*)\b"
+    r"|(?:^\s*(?:please\s+|can\s+you\s+)?|\b)list\s+(?:all\s+|the\s+|every\s+)?"
+    r"(?:functions?|methods?|classes|symbols?|definitions?)\b)", re.I | re.S)
 FILE_MENTION = re.compile(r"\b[\w\-./\\]+\.\w+\b")
-PRESENCE_TR = re.compile(r"[çğıöşü]|var ?m[ıi]|hangi", re.I)
+EXPLICIT_SYM_PATTERNS = [
+    re.compile(r"[`'\"]([A-Za-z_]\w*)[`'\"]"),
+    re.compile(r"\b([A-Za-z_]\w*)\s+(?:adında|adinda|adlı|adli|isimli|isminde|diye)\b", re.I),
+    re.compile(r"\b(?:named|called)\s+([A-Za-z_]\w*)\b", re.I),
+    re.compile(r"\b([A-Za-z_]\w*)\s+(?:fonksiyonu?|metodu?|metot|metod|sınıfı?|sinifi?|"
+               r"function|method|class)\b", re.I),
+    re.compile(r"\b(?:fonksiyon|metot|metod|sınıf|sinif|function|method|class)\s+"
+               r"([A-Za-z_]\w*)\b", re.I),
+]
 
 
-def _file_matches(path: str, asked: str) -> bool:
-    path = path.replace("\\", "/")
-    asked = asked.replace("\\", "/")
-    asked = asked[2:] if asked.startswith("./") else asked
-    return path == asked or ("/" not in asked and Path(path).name == asked)
+def _is_tr(query: str) -> bool:
+    return bool(TR_CHARS_RE.search(query) or TR_WORDS_RE.search(query))
+
+
+def _extract_symbol_name(symbol_query: str, syms: dict) -> str:
+    for pat in EXPLICIT_SYM_PATTERNS:
+        for m in pat.finditer(symbol_query):
+            cand = m.group(1)
+            if cand.lower() not in STOPWORDS:
+                return cand
+    tokens = [t for t in re.findall(r"[A-Za-z_]\w*", symbol_query)
+              if t.lower() not in STOPWORDS]
+    for t in tokens:
+        if t in syms:
+            return t
+    return tokens[0] if tokens else "?"
 
 
 def resolve_deterministic(svc, query: str, file: str | None = None):
@@ -116,7 +174,7 @@ def resolve_deterministic(svc, query: str, file: str | None = None):
     None dönerse soru RAG'a (retrieve-then-generate) gider."""
     syms = build_symbols(svc)
     low = query.lower()
-    tr = bool(PRESENCE_TR.search(low))
+    tr = _is_tr(query)
 
     mf = FILE_MENTION.search(query)
     mfile = file or (mf.group(0) if mf else None)
@@ -143,22 +201,15 @@ def resolve_deterministic(svc, query: str, file: str | None = None):
 
     if PRESENCE_Q.search(low):
         symbol_query = FILE_MENTION.sub(" ", query) if mfile else query
-        tokens = re.findall(r"\w+", symbol_query)
-        for t in tokens:
-            if t in syms:
-                locs = [l for l in syms[t] if not mfile or _file_matches(l["path"], mfile)]
-                if locs:
-                    parts = [l["path"] + ":" + str(l["start"]) for l in locs]
-                    ans = (f"Evet, `{t}` tanımlı: {', '.join(parts)}" if tr
-                           else f"Yes, `{t}` is defined: {', '.join(parts)}")
-                    return {"answer": ans, "sources": [dict(l, name=t) for l in locs],
-                            "used_model": False, "resolution": "symbol-table"}
-                name = t
-                break
-        else:
-            asked = [t for t in tokens
-                     if t.lower() not in STOPWORDS and t.lower() not in syms]
-            name = asked[0] if asked else "?"
+        name = _extract_symbol_name(symbol_query, syms)
+        if name in syms:
+            locs = [l for l in syms[name] if not mfile or _file_matches(l["path"], mfile)]
+            if locs:
+                parts = [l["path"] + ":" + str(l["start"]) for l in locs]
+                ans = (f"Evet, `{name}` tanımlı: {', '.join(parts)}" if tr
+                       else f"Yes, `{name}` is defined: {', '.join(parts)}")
+                return {"answer": ans, "sources": [dict(l, name=name) for l in locs],
+                        "used_model": False, "resolution": "symbol-table"}
         scope = (f"`{mfile}` dosyasında" if tr else f"in `{mfile}`") if mfile else \
             ("indekslenen dosyalarda" if tr else "in the indexed files")
         ans = (f"Hayır — {scope} `{name}` adında fonksiyon/sınıf yok." if tr
@@ -192,13 +243,17 @@ CONTEXT:
 """
 
 
-def make_context(svc, intent: str, k: int):
-    chunks = retrieve(svc, intent, k)
+def make_context(svc, intent: str, k: int, file: str | None = None):
+    chunks = retrieve(svc, intent, k, file=file)
     syms = build_symbols(svc)
     fact_lines = []
-    for n, ls in sorted(syms.items())[:40]:
-        locs = ", ".join(l["path"] + ":" + str(l["start"]) for l in ls[:2])
-        fact_lines.append("- " + n + " (" + locs + ")")
+    for n, ls in sorted(syms.items()):
+        filtered = [l for l in ls if not file or _file_matches(l["path"], file)]
+        if filtered:
+            locs = ", ".join(l["path"] + ":" + str(l["start"]) for l in filtered[:2])
+            fact_lines.append("- " + n + " (" + locs + ")")
+        if len(fact_lines) >= 40:
+            break
     facts = "\n".join(fact_lines) or "(boş)"
     parts = ["--- " + c["path"] + ":" + str(c["start"]) + "-" + str(c["end"]) +
              " (" + c["kind"] + ")\n" + c["text"] for c in chunks]
@@ -215,6 +270,8 @@ class Q(BaseModel):
 
 class PatchReq(BaseModel):
     intent: str
+    k: int = 8
+    max_attempts: int = 3
     dry_run: bool = False
 
 
@@ -228,40 +285,28 @@ def build_app(svc: IndexService) -> FastAPI:
         return svc.status()
 
     async def files():
-        return {"target": str(svc.target),
-                "files": [{"path": r, "chunks": v["chunks"]}
-                          for r, v in sorted(svc.state.items()) if v.get("chunks")]}
+        st = svc.status()
+        return {"target": st["target"], "files": st["files"]}
 
     async def file_content(path: str):
-        p = (svc.target / path).resolve()
-        if not str(p).startswith(str(svc.target) + os.sep) or not p.is_file():
-            raise HTTPException(400, "geçersiz dosya yolu")
-        return {"path": path, "content": p.read_text(encoding="utf-8", errors="replace")}
+        try:
+            content = svc.read_file(path)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return {"path": path, "content": content}
 
     async def chunks(page: int = 1, size: int = 20, path: str | None = None):
-        if path:
-            data = svc.col.get(where={"path": path}, include=["documents", "metadatas"])
-        else:
-            data = svc.col.get(include=["documents", "metadatas"])
-        rows = sorted(zip(data["ids"], data["documents"], data["metadatas"]),
-                      key=lambda r: (r[2]["path"], r[2]["start"]))
-        total = len(rows)
-        start = max(0, (page - 1) * size)
-        sel = rows[start:start + size]
-        return {"total": total, "page": page, "size": size,
-                "has_more": start + size < total,
-                "chunks": [{"id": i, "path": m["path"], "kind": m["kind"],
-                            "start": m["start"], "end": m["end"], "text": d}
-                           for i, d, m in sel]}
+        return svc.list_chunks(page=page, size=size, path=path)
 
     async def context(q: Q):
-        return {"query": q.intent, "k": q.k, "results": retrieve(svc, q.intent, q.k)}
+        return {"query": q.intent, "k": q.k,
+                "results": retrieve(svc, q.intent, q.k, file=q.file)}
 
     async def ask(q: Q):
         det = resolve_deterministic(svc, q.intent, q.file)
         if det:
             return det
-        chunks_list, prompt = make_context(svc, q.intent, q.k)
+        chunks_list, prompt = make_context(svc, q.intent, q.k, file=q.file)
         try:
             answer = _ollama_generate(prompt)
         except Exception as exc:  # ollama kapalıysa net hata
@@ -269,27 +314,39 @@ def build_app(svc: IndexService) -> FastAPI:
         return {"answer": answer, "sources": chunks_list,
                 "used_model": True, "model": LLM_MODEL, "resolution": "rag"}
 
-    async def events():
-        def gen():
+    async def events(request: Request):
+        async def gen():
+            yield ": connected\n\n"
             last = 0
-            while True:
+            ticks = 0
+            while not await request.is_disconnected():
                 evs = svc.events_since(last)
                 if evs:
                     for e in evs:
                         yield "data: " + json.dumps(e) + "\n\n"
                     last = evs[-1]["id"]
-                time.sleep(0.4)
-        return StreamingResponse(gen(), media_type="text/event-stream")
+                    ticks = 0
+                else:
+                    ticks += 1
+                    if ticks >= 25:
+                        yield ": keepalive\n\n"
+                        ticks = 0
+                await asyncio.sleep(0.4)
+        return StreamingResponse(
+            gen(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     async def patch_run(q: PatchReq):  # P3: üret → sanity → apply → validate → rollback
         from p3.patch_loop import run_patch_loop
+        k = max(1, min(int(q.k), 20))
+        max_iter = max(1, min(int(q.max_attempts), 3))
         if q.dry_run:  # bonus 2: diske dokunmadan önizleme (bonus/dryrun.py)
             try:
                 from bonus.dryrun import run_dry_run
             except ImportError:
                 raise HTTPException(503, "dry-run bonus'u kurulu değil (bonus/dryrun.py yok)")
-            return run_dry_run(svc, q.intent)
-        return run_patch_loop(svc, q.intent)
+            return run_dry_run(svc, q.intent, max_iter=max_iter, k=k)
+        return run_patch_loop(svc, q.intent, max_iter=max_iter, k=k)
 
     # kanonik adlar + P1 uyumlu /api/* takma adları
     for get in [(index, "/", "/"), (status, "/status", "/api/status"),

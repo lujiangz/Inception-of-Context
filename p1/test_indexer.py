@@ -81,6 +81,29 @@ def main():
         assert not watched_path(target, target / "node_modules" / "pkg" / "index.js")
         assert not watched_path(target, target / ".hidden" / "x.py")
         assert not watched_path(target, target / "calc.py.ioc.tmp")
+        assert not watched_path(target, target / "compiled.pyc")
+
+        # silent update_diff: indeks güncellenir ama event akışına gürültü düşmez
+        v_before = svc.event_version
+        write(target / "silent.py", "def quiet():\n    return 1\n")
+        assert svc.update_diff(silent=True) == ["silent.py"]
+        assert svc.event_version == v_before
+        assert "def quiet" in svc.read_file("silent.py")
+        assert svc.list_chunks(path="silent.py")["total"] == 1
+
+        # ioc.config.yml skip listesi hem find_files hem watched_path tarafından korunur
+        write(target / "ioc.config.yml", "validate: python -m py_compile {files}\nskip:\n  - runtime.json\n")
+        write(target / "runtime.json", '{"x": 1}\n')
+        svc.update_diff()
+        assert "runtime.json" not in {f["path"] for f in svc.status()["files"]}
+        assert not watched_path(target, target / "runtime.json")
+
+        # P1 dashboard: Overview + Files var, Q&A / Patch kapalı; tam HTML'de 4 sekme var
+        from dashboard import HTML, P1_HTML
+        assert 'data-page="page1"' in P1_HTML and 'data-page="page_files"' in P1_HTML
+        assert 'data-page="page2"' not in P1_HTML and 'data-page="page3"' not in P1_HTML
+        assert 'data-page="page2"' in HTML and 'data-page="page3"' in HTML
+        assert 'id="pk"' in HTML and 'id="pmax"' in HTML
 
         print("OK - all indexer checks passed")
     finally:
