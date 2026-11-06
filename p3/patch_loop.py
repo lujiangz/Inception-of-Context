@@ -5,6 +5,8 @@ Apply atomiktir: her dosya önce `*.ioc.tmp`'ye yazılır, hepsi hazır olunca `
 Rollback döngü başındaki hedefi **birebir** geri koyar (hedef ağacın tam snapshot'u alınır).
 """
 import ast
+from contextlib import nullcontext
+import inspect
 import json
 import os
 import re
@@ -26,15 +28,21 @@ MAX_ITER = 3
 GEN_TIMEOUT = 300.0
 VALIDATE_TIMEOUT = 180.0
 
-# P2 retrieval marker'ları içeriğe sızaarsan sert red
-MARKERS = ("CONTEXT:", "SEMBOL TABLOSU", "SORU:", "[eşleşen chunk yok]", "--- ")
+# P2/P3 retrieval marker'ları içeriğe sızarsa sert red
+MARKERS = ("CONTEXT:", "SEMBOL TABLOSU", "SORU:", "[eşleşen chunk yok]",
+           "(eşleşen chunk yok)", "TAM DOSYA ", "İlgili chunk'lar:", "--- ")
 NULLISH = {"", "none", "null"}
+NON_PY_CODE_EXT = {".js", ".ts", ".jsx", ".tsx", ".go", ".java", ".rs", ".c", ".cpp", ".cs"}
+BRACE_STUB_RE = re.compile(
+    r"(?:function\s+(\w+)|fn\s+(\w+)|func\s+(?:\([^)]*\)\s*)?(\w+))\s*\([^)]*\)"
+    r"(?:\s*[^{;\n]*)?\{\s*(?:return(?:\s+(?:null|nil|undefined))?\s*;?\s*)?\}",
+    re.S)
 
 
 # ----------------------------------------------------------------- sanity
 def _inside_target(svc, rel: str) -> bool:
     p = (svc.target / rel).resolve()
-    return rel and not rel.startswith(("/", "\\")) and ".." not in Path(rel).parts \
+    return bool(rel) and not rel.startswith(("/", "\\")) and ".." not in Path(rel).parts \
         and str(p).startswith(str(svc.target) + os.sep)
 
 
@@ -62,8 +70,14 @@ def _stub_defs(content: str) -> list:
     return stubs
 
 
+def _non_py_stubs(content: str, ext: str) -> list:
+    if ext not in NON_PY_CODE_EXT:
+        return []
+    return [next(g for g in m.groups() if g) for m in BRACE_STUB_RE.finditer(content)]
+
+
 def _import_names(line: str) -> list:
-    """Bir import satırının kodda kullanılabilecek isimlerini çıkarır (simple-CSS değil)."""
+    """Bir import satırının kodda kullanılabilecek isimlerini çıkarır."""
     m = re.match(r"from\s+(\S+)\s+import\s+(.+)$", line)
     if m:
         return [p.strip().split(" as ")[-1].strip() for p in m.group(2).split(",")
@@ -78,29 +92,54 @@ def _import_names(line: str) -> list:
     return out
 
 
+def _imported_symbols(code: str) -> set | None:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add((alias.asname or alias.name.split(".")[0]).strip())
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names.add((alias.asname or alias.name).strip())
+    return names
+
+
 def sanity_check(svc, patch: dict) -> str | None:
     """Sert kontroller: her geçersizlik patch'i BÜTÜNÜYLE reddeder (uyarı değil)."""
-    files = (patch or {}).get("files")
-    if not files:
+    if not isinstance(patch, dict):
+        return "patch bir JSON objesi olmalı"
+    files = patch.get("files")
+    if not isinstance(files, list) or not files:
         return "patch'te dosya listesi boş"
-    if not isinstance((patch or {}).get("summary"), str) or not patch.get("summary", "").strip():
+    if not isinstance(patch.get("summary"), str) or not patch.get("summary", "").strip():
         return "summary alanı (kısa açıklayıcı) zorunlu"
     if len(files) > 3:
         return f"tek patch en fazla 3 dosyaya dokunur ({len(files)} var)"
+    seen_paths = set()
     for f in files:
+        if not isinstance(f, dict):
+            return "files elemanları obje olmalı"
         path, op = f.get("path"), f.get("op")
         if op not in ("create", "modify", "delete"):
             return f"geçersiz op: {op!r}"
-        if not path or not _inside_target(svc, path):
+        if not isinstance(path, str) or not _inside_target(svc, path):
             return f"hedef dışı/geçersiz yol: {path!r}"
-        if Path(path).as_posix() == "ioc.config.yml":
+        norm_rel = Path(path).as_posix()
+        if norm_rel in seen_paths:
+            return f"aynı dosya patch içinde birden fazla kez geçemez: {path}"
+        seen_paths.add(norm_rel)
+        if norm_rel == "ioc.config.yml":
             return "ioc.config.yml patch ile değiştirilemez"
         content = f.get("content")
         if op != "delete" and (not isinstance(content, str) or content.strip().lower() in NULLISH):
             return f"{path}: içerik 'None'/'null'/boş olamaz"
         target = svc.target / path
         if op == "create":
-            if target.exists():
+            if target.exists() or target.is_symlink():
                 return f"zaten var olan dosya create edilemez: {path}"
             if content and not target.parent.is_dir():
                 return f"{path}: üst dizin mevcut değil"
@@ -110,21 +149,24 @@ def sanity_check(svc, patch: dict) -> str | None:
         old = (target.read_text(encoding="utf-8", errors="replace")
                if op == "modify" and target.is_file() else None)
         if content and any(m in content for m in MARKERS):
-            return f"{path}: retrieval marker sızaşı tespit edildi (sert red)"
+            return f"{path}: retrieval marker sızması tespit edildi (sert red)"
         if old and path.endswith(".py"):
-            # modify dosya başını kırmamalı: KULLANILAN import'lar içerikte kalmalı
-            # (eşleşme: import'un tanımladığı isimler yeni içerikte geçiyorsa satır
-            # bununla birlikte korunmalı; kullanılmayan import'un düşmesine izin.)
+            new_imports = _imported_symbols(content)
             for imp in re.findall(r"^\s*(?:import\s+\S+|from\s+\S+\s+import\s+[^\n]+)",
                                   old, re.M):
                 stripped = imp.strip()
                 names = _import_names(stripped)
                 alive = [n for n in names if n and re.search(
                     r"\b" + re.escape(n) + r"\b", content)]
-                if alive and stripped not in content:  # kullanılan import düşürülemez
-                    return f"{path}: modify orijinal import'u düşürdü: {stripped}"
-        if content and path.endswith(".py"):
-            stubs = _stub_defs(content)
+                if alive:
+                    missing = ([n for n in alive if n not in new_imports]
+                               if new_imports is not None
+                               else ([stripped] if stripped not in content else []))
+                    if missing:
+                        return f"{path}: modify orijinal import'u düşürdü: {stripped}"
+        if content:
+            ext = Path(path).suffix.lower()
+            stubs = _stub_defs(content) if ext == ".py" else _non_py_stubs(content, ext)
             if stubs:
                 return f"{path}: stub gövde tanımı yasak ({', '.join(stubs)})"
         if old and len(content) < 0.4 * len(old):
@@ -147,13 +189,21 @@ def snapshot_files(svc, patch: dict) -> dict:
     return snap
 
 
+def _db_inside_target(svc) -> Path | None:
+    db_path = getattr(svc, "db_path", None)
+    if db_path and Path(db_path).resolve().is_relative_to(svc.target):
+        return Path(db_path).resolve()
+    return None
+
+
 def snapshot_target(svc):
     """Validatör artıkları ve izinler dahil hedefin tamamını geçici dizinde sakla."""
-    # ponytail: tam ağaç kopyası demo ölçeğinde; büyük hedeflerde manifest tabanlı snapshot gerekir.
     tmp = tempfile.TemporaryDirectory(prefix="ioc-rollback-")
     backup = Path(tmp.name) / "target"
+    db_in = _db_inside_target(svc)
+    ignore = (shutil.ignore_patterns(db_in.name) if db_in else None)
     try:
-        shutil.copytree(svc.target, backup, symlinks=True)
+        shutil.copytree(svc.target, backup, symlinks=True, ignore=ignore)
     except Exception:
         tmp.cleanup()
         raise
@@ -176,7 +226,7 @@ def _new_tmp(path: Path, data: bytes) -> Path:
 
 
 def apply_patch(svc, patch: dict):
-    """Atomik: create/modify önce benzersiz tmp'lere yazılır, sonra os.replace."""
+    """Atomik: create/modify önce benzersiz *.ioc.tmp'lere yazılır, sonra os.replace."""
     tmps = []
     try:
         for f in patch["files"]:
@@ -190,15 +240,20 @@ def apply_patch(svc, patch: dict):
             os.replace(tmp, dest)  # aynı diskte atomik
     finally:
         for tmp, _ in tmps:
-            tmp.unlink(missing_ok=True)  # kranda tmp kalıntısı bırakma
-    svc.update_diff()
+            tmp.unlink(missing_ok=True)  # kalıntı bırakma
 
 
 def rollback(svc, backup: Path):
     """Validatörün eklediği dosyaları sil; içerikleri ve izinleri snapshot'tan geri koy."""
+    db_in = _db_inside_target(svc)
     for root, dirs, files in os.walk(svc.target, topdown=False, followlinks=False):
+        root_p = Path(root)
+        if db_in and (root_p == db_in or root_p.is_relative_to(db_in)):
+            continue
         for name in dirs + files:
-            p = Path(root) / name
+            p = root_p / name
+            if db_in and p == db_in:
+                continue
             original = backup / p.relative_to(svc.target)
             if p.is_symlink() or original.is_symlink():
                 if p.is_symlink() or p.is_file():
@@ -212,7 +267,7 @@ def rollback(svc, backup: Path):
                     shutil.rmtree(p)
     shutil.copytree(backup, svc.target, symlinks=True, dirs_exist_ok=True)
     shutil.copystat(backup, svc.target)
-    svc.update_diff()
+    svc.update_diff(silent=True)
     svc.log("rollback", "(patch-loop)", "hedef dizin eski durumuna döndü")
 
 
@@ -222,7 +277,7 @@ def load_validator(svc):
     if not cfg.is_file():
         return None, "ioc.config.yml bulunamadı"
     try:
-        data = yaml.safe_load(cfg.read_text()) or {}
+        data = yaml.safe_load(cfg.read_text(encoding="utf-8", errors="replace")) or {}
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         return None, f"ioc.config.yml okunamadı: {exc}"
     if not isinstance(data, dict):
@@ -238,18 +293,37 @@ def validate(svc, patch: dict, cmd: str | None = None):
         cmd, err = load_validator(svc)
         if err:
             return False, err
+    from p1.indexer import find_files
     rel = [f["path"] for f in patch["files"] if f["op"] != "delete"]
-    if not rel and "{files}" in cmd:
-        rel = [f["path"] for f in svc.status()["files"] if f["path"].endswith(".py")]
+    if "py_compile" in cmd and "{files}" in cmd:
+        rel = [p for p in rel if p.endswith(".py")]
+        if not rel:
+            rel = [str(p.relative_to(svc.target)) for p in find_files(svc.target)
+                   if p.suffix.lower() == ".py"]
+        if not rel:
+            return True, "derlenecek .py dosyası yok"
+    elif not rel and "{files}" in cmd:
+        rel = [str(p.relative_to(svc.target)) for p in find_files(svc.target)
+               if p.suffix.lower() == ".py"]
+    env = os.environ.copy()
+    py_dir = str(Path(sys.executable).parent)
+    env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
     try:
-        cmd2 = cmd.replace("{files}", " ".join(shlex.quote(p) for p in rel))
-        tokens = shlex.split(cmd2)
-        if not tokens:
-            return False, "validator komutu boş"
-        if tokens[0] in ("python", "python3"):  # aynı ortam: mevcut interpreter
-            tokens[0] = sys.executable
-        r = subprocess.run(tokens, cwd=svc.target, capture_output=True,
-                           text=True, timeout=VALIDATE_TIMEOUT)
+        quoted_files = " ".join(shlex.quote(p) for p in rel)
+        cmd2 = cmd.replace("{files}", quoted_files)
+        if any(op in cmd for op in ("&&", "||", ";", "|")):
+            cmd_shell = re.sub(r"(?<![\w./-])python3?(?=\s|$)",
+                               shlex.quote(sys.executable), cmd2)
+            r = subprocess.run(cmd_shell, shell=True, cwd=svc.target, env=env,
+                               capture_output=True, text=True, timeout=VALIDATE_TIMEOUT)
+        else:
+            tokens = shlex.split(cmd2)
+            if not tokens:
+                return False, "validator komutu boş"
+            if tokens[0] in ("python", "python3"):  # aynı ortam: mevcut interpreter
+                tokens[0] = sys.executable
+            r = subprocess.run(tokens, cwd=svc.target, env=env, capture_output=True,
+                               text=True, timeout=VALIDATE_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, f"validator {VALIDATE_TIMEOUT}s'de bitmedi"
     except (OSError, ValueError) as exc:
@@ -295,9 +369,9 @@ def _inventory(svc, intent, k=8):
     return chunks, syms
 
 
-GEN_PROMPT = """KOD ACTANI. Kullanıcı isteği için YAPISAL JSON PATCH üret.
+GEN_PROMPT = """KOD ASİSTANI. Kullanıcı isteği için YAPISAL JSON PATCH üret.
 ÇOK ÖNEMLİ: Çıktın TEK OLARAK aşağıdaki şemada geçerli bir JSON objesi olmalı —
-markdown yok, açıklama yok, kod çit yok, diff yok.
+markdown yok, açıklama yok, kod çiti yok, diff yok.
 
 ŞEMA:
 {{"summary": "<kısa açıklama>", "files": [
@@ -306,7 +380,7 @@ markdown yok, açıklama yok, kod çit yok, diff yok.
 
 KURALLAR:
 - op=modify: dosyanın TAM yeni içeriğini ver (eskisiyle birleştirilmiş hal).
-  "TAM DOSYA" bölümündeki gerçek metinten başla: import'lar ve üst bilgiler
+  "TAM DOSYA" bölümündeki gerçek metinden başla: import'lar ve üst bilgiler
   dosya başından ASLA düşmez; yalnızca istenen değişikliği yap.
 - op=create: dosya mevcut OLMAMALI; tam ve işlevsel içerik.
 - op=delete: content "" olsun.
@@ -315,7 +389,7 @@ KURALLAR:
 - Yalnızca mevcut kod tabanını genişlet/düzelt; UZAK kütüphane ekleme.
 - JSON KAÇIŞ KURALLARI (kritik): "content" alanı geçerli bir JSON dizesi olmalı —
   içeride kalan tüm çift tırnak \\" kaçışıyla yazılmalı. Kolaylık için Python
-  docstringlerinden kaçın veya üçlü tırnak (''') kullan.
+  docstringlerinden kaçın veya üçlü tek tırnak (''') kullan.
 
 Mevcut kod tabanı:
 {code}
@@ -332,8 +406,8 @@ def _ollama_raw(prompt: str) -> str:
     return resp.json()["response"]
 
 
-def generate(svc, intent: str, history: list) -> dict:
-    chunks, syms = _inventory(svc, intent)
+def generate(svc, intent: str, history: list, k: int = 8) -> dict:
+    chunks, syms = _inventory(svc, intent, k=k)
     parts = []
     for c in chunks:
         parts.append("--- " + c["path"] + ":" + str(c["start"]) + "-" + str(c["end"])
@@ -378,21 +452,35 @@ def generate(svc, intent: str, history: list) -> dict:
         return _extract_json(raw2)
 
 
+def _call_generate(svc, intent: str, history: list, k: int) -> dict:
+    params = list(inspect.signature(generate).parameters.values())
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    if has_varargs or len(params) >= 4:
+        return generate(svc, intent, history, k)
+    return generate(svc, intent, history)
+
+
 # ----------------------------------------------------------------- döngü
-def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER) -> dict:
-    """Zorunlu akış: üret → sanity → atomik apply → validate → (başarısızsa) rollback.
+def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER, k: int = 8) -> dict:
+    """Zorunlu akış: üret → sanity → atomik apply → validate → sessiz reindex (veya rollback).
     Bonus (dry-run/reindex/visual-diff) bonus/ içinde; çekirdek guarded hook ile değişir."""
+    max_iter = max(1, min(int(max_iter), MAX_ITER))
+    k = max(1, min(int(k), 20))
     attempts = []
     diff_snap = {}
-    tmp, backup = snapshot_target(svc)
+    lock = getattr(svc, "lock", None) or nullcontext()
+    dirty = getattr(svc, "dirty", None)
+    with lock:
+        tmp, backup = snapshot_target(svc)
     try:
         for i in range(1, max_iter + 1):
             t0 = time.time()
             a = {"n": i, "generation": {"ok": False}, "sanity": None,
                  "apply": None, "validation": None, "rolled_back": False}
             try:
-                patch = generate(svc, intent,
-                                 [x.get("error", "") for x in attempts if x.get("error")])
+                patch = _call_generate(
+                    svc, intent,
+                    [x.get("error", "") for x in attempts if x.get("error")], k)
                 a["generation"] = {"ok": True, "patch": patch, "summary": patch.get("summary")}
             except Exception as exc:
                 a["error"] = f"üretim hatası: {exc}"
@@ -400,61 +488,72 @@ def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER) -> dict:
                 attempts.append(a)
                 continue
 
-            reason = sanity_check(svc, patch)
-            if reason:
-                a["sanity"] = {"ok": False, "reason": reason}
-                a["error"] = f"sanity: {reason}"
-                a["ms"] = round((time.time() - t0) * 1000)
-                attempts.append(a)
-                continue
-            a["sanity"] = {"ok": True}
+            with lock:
+                reason = sanity_check(svc, patch)
+                if reason:
+                    a["sanity"] = {"ok": False, "reason": reason}
+                    a["error"] = f"sanity: {reason}"
+                    a["ms"] = round((time.time() - t0) * 1000)
+                    attempts.append(a)
+                    continue
+                a["sanity"] = {"ok": True}
 
-            # Komut apply'dan önce sabitlenir; patch kendi validatörünü değiştiremez.
-            cmd, config_error = load_validator(svc)
-            if config_error:
-                a["validation"] = {"ok": False, "output": config_error}
-                a["error"] = f"validation: {config_error}"
-                a["ms"] = round((time.time() - t0) * 1000)
-                attempts.append(a)
-                continue
+                # Komut apply'dan önce sabitlenir; patch kendi validatörünü değiştiremez.
+                cmd, config_error = load_validator(svc)
+                if config_error:
+                    a["validation"] = {"ok": False, "output": config_error}
+                    a["error"] = f"validation: {config_error}"
+                    a["ms"] = round((time.time() - t0) * 1000)
+                    attempts.append(a)
+                    continue
 
-            diff_snap.update({r: v for r, v in snapshot_files(svc, patch).items()
-                              if r not in diff_snap})
-            try:
-                apply_patch(svc, patch)
-                a["apply"] = {"ok": True}
-            except Exception as exc:
-                a["apply"] = {"ok": False, "error": str(exc)}
-                a["error"] = f"apply hatası: {exc}"
+                diff_snap.update({r: v for r, v in snapshot_files(svc, patch).items()
+                                  if r not in diff_snap})
+                try:
+                    apply_patch(svc, patch)
+                    a["apply"] = {"ok": True}
+                except Exception as exc:
+                    a["apply"] = {"ok": False, "error": str(exc)}
+                    a["error"] = f"apply hatası: {exc}"
+                    rollback(svc, backup)
+                    if dirty:
+                        dirty.clear()
+                    a["rolled_back"] = True
+                    a["ms"] = round((time.time() - t0) * 1000)
+                    attempts.append(a)
+                    continue
+
+                try:
+                    ok, out = validate(svc, patch, cmd)
+                except Exception as exc:  # her validatör hatası rollback yolundan geçer
+                    ok, out = False, f"validator hatası: {exc}"
+                a["validation"] = {"ok": ok, "output": out}
+                if ok:
+                    svc.update_diff(silent=True)  # başarıda sessiz reindex
+                    if dirty:
+                        dirty.clear()
+                    a["ms"] = round((time.time() - t0) * 1000)
+                    attempts.append(a)
+                    res = {"intent": intent, "status": "applied", "model": PATCH_MODEL,
+                           "attempts": attempts, "final_patch": patch}
+                    try:  # bonus/diffwork varsa applied yanıta visual-diff verisi eklenir
+                        from bonus.diffwork import attach_diffs
+                        attach_diffs(res, svc, patch, diff_snap)
+                    except ImportError:
+                        pass
+                    return res
+                a["error"] = f"validation rc!=0: {out[:300]}"
                 rollback(svc, backup)
+                if dirty:
+                    dirty.clear()
                 a["rolled_back"] = True
                 a["ms"] = round((time.time() - t0) * 1000)
                 attempts.append(a)
-                continue
 
-            try:
-                ok, out = validate(svc, patch, cmd)
-            except Exception as exc:  # her validatör hatası rollback yolundan geçer
-                ok, out = False, f"validator hatası: {exc}"
-            a["validation"] = {"ok": ok, "output": out}
-            if ok:
-                a["ms"] = round((time.time() - t0) * 1000)
-                attempts.append(a)
-                res = {"intent": intent, "status": "applied", "model": PATCH_MODEL,
-                       "attempts": attempts, "final_patch": patch}
-                try:  # bonus/diffwork varsa applied yanıta visual-diff verisi eklenir
-                    from bonus.diffwork import attach_diffs
-                    attach_diffs(res, svc, patch, diff_snap)
-                except ImportError:
-                    pass
-                return res
-            a["error"] = f"validation rc!=0: {out[:300]}"
-            rollback(svc, backup)
-            a["rolled_back"] = True
-            a["ms"] = round((time.time() - t0) * 1000)
-            attempts.append(a)
-
-        rollback(svc, backup)  # final garanti: birebir eski hedef
+        with lock:
+            rollback(svc, backup)  # final garanti: birebir eski hedef
+            if dirty:
+                dirty.clear()
         return {"intent": intent, "status": "rolled_back", "model": PATCH_MODEL,
                 "attempts": attempts, "final_patch": None}
     finally:
