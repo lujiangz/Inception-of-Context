@@ -53,7 +53,7 @@ def main():
 
         # ---- bonus 2: dry-run (bonus/dryrun.py) — disk byte-birebir korunur, diff üretir
         h0 = hashlib.sha256((tmp / "src" / "store.py").read_bytes()).hexdigest()
-        pl.generate = lambda svc_, i, h: {"summary": "s", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "s", "files": [
             {"path": "store.py", "op": "modify",
              "content": PY + "\n    def count(self):\n        return len(self.tasks)\n"}]}
         r = run_dry_run(svc, "count ekler")
@@ -67,7 +67,7 @@ def main():
         r = c.post("/patch", json={"intent": "count ekler", "dry_run": True})
         assert r.status_code == 200 and r.json()["status"] == "dry_run", r.status_code
         # başarısızlık hali: sanity red → dry_run_failed, yine dokunulmadı
-        pl.generate = lambda svc_, i, h: {"summary": "s", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "s", "files": [
             {"path": "yoks.py", "op": "modify", "content": "a=1\n"}]}
         r = run_dry_run(svc, "fail")
         assert r["status"] == "dry_run_failed" and r["diffs"] == [] and r["final_patch"] is None
@@ -75,7 +75,7 @@ def main():
         print("bonus 2 OK — dry-run (dokunulmazlık + diff + API + hata hali)")
 
         # ---- bonus 3: applied yanıtta da diff (bonus/diffwork + p3 guarded hook)
-        pl.generate = lambda svc_, i, h: {"summary": "new", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "new", "files": [
             {"path": "extra.py", "op": "create", "content": "print('hi')\n"}]}
         r = pl.run_patch_loop(svc, "create")
         assert r["status"] == "applied" and r["diffs"][0]["op"] == "create"

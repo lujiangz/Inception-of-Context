@@ -5,8 +5,8 @@ Apply atomiktir: her dosya önce `*.ioc.tmp`'ye yazılır, hepsi hazır olunca `
 Rollback döngü başındaki hedefi **birebir** geri koyar (hedef ağacın tam snapshot'u alınır).
 """
 import ast
+from collections import Counter
 from contextlib import nullcontext
-import inspect
 import json
 import os
 import re
@@ -16,21 +16,25 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 from pathlib import Path
 
 import httpx
 import yaml
 
+from p1.indexer import PATCH_MODEL, find_files
+
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-PATCH_MODEL = os.environ.get("IOC_PATCH_MODEL", "qwen2.5-coder:3b")
 MAX_ITER = 3
 GEN_TIMEOUT = 300.0
 VALIDATE_TIMEOUT = 180.0
 
 # P2/P3 retrieval marker'ları içeriğe sızarsa sert red
 MARKERS = ("CONTEXT:", "SEMBOL TABLOSU", "SORU:", "[eşleşen chunk yok]",
-           "(eşleşen chunk yok)", "TAM DOSYA ", "İlgili chunk'lar:", "--- ")
+           "(eşleşen chunk yok)", "TAM DOSYA ", "İlgili chunk'lar:")
+# retrieval chunk başlığı: "--- yol:başlangıç-bitiş (tür)" — çıplak "--- " (YAML/yorum) marker sayılmaz
+CHUNK_HEADER_RE = re.compile(r"^--- \S+:\d+-\d+ \(\w+\)", re.M)
 NULLISH = {"", "none", "null"}
 NON_PY_CODE_EXT = {".js", ".ts", ".jsx", ".tsx", ".go", ".java", ".rs", ".c", ".cpp", ".cs"}
 BRACE_STUB_RE = re.compile(
@@ -74,22 +78,6 @@ def _non_py_stubs(content: str, ext: str) -> list:
     if ext not in NON_PY_CODE_EXT:
         return []
     return [next(g for g in m.groups() if g) for m in BRACE_STUB_RE.finditer(content)]
-
-
-def _import_names(line: str) -> list:
-    """Bir import satırının kodda kullanılabilecek isimlerini çıkarır."""
-    m = re.match(r"from\s+(\S+)\s+import\s+(.+)$", line)
-    if m:
-        return [p.strip().split(" as ")[-1].strip() for p in m.group(2).split(",")
-                if p.strip()]
-    rhs = (line.split("import", 1)[-1]).strip()
-    out = []
-    for p in rhs.split(","):
-        p = p.strip()
-        if not p:
-            continue
-        out.append(p.split(" as ")[-1].split(".")[0].strip())  # modl.sub → sadece ana isim
-    return out
 
 
 def _imported_symbols(code: str) -> set | None:
@@ -148,25 +136,20 @@ def sanity_check(svc, patch: dict) -> str | None:
                 return f"bulunmayan dosyaya {op}: {path}"
         old = (target.read_text(encoding="utf-8", errors="replace")
                if op == "modify" and target.is_file() else None)
-        if content and any(m in content for m in MARKERS):
+        if content and (any(m in content for m in MARKERS) or CHUNK_HEADER_RE.search(content)):
             return f"{path}: retrieval marker sızması tespit edildi (sert red)"
         if old and path.endswith(".py"):
-            new_imports = _imported_symbols(content)
-            for imp in re.findall(r"^\s*(?:import\s+\S+|from\s+\S+\s+import\s+[^\n]+)",
-                                  old, re.M):
-                stripped = imp.strip()
-                names = _import_names(stripped)
-                alive = [n for n in names if n and re.search(
-                    r"\b" + re.escape(n) + r"\b", content)]
-                if alive:
-                    missing = ([n for n in alive if n not in new_imports]
-                               if new_imports is not None
-                               else ([stripped] if stripped not in content else []))
-                    if missing:
-                        return f"{path}: modify orijinal import'u düşürdü: {stripped}"
+            old_names, new_names = _imported_symbols(old), _imported_symbols(content)
+            if old_names and new_names is not None:  # yeni içerik derlenmiyorsa validatör yakalar
+                missing = sorted(n for n in old_names - new_names
+                                 if re.search(r"\b" + re.escape(n) + r"\b", content))
+                if missing:
+                    return f"{path}: modify orijinal import'u düşürdü: {', '.join(missing)}"
         if content:
             ext = Path(path).suffix.lower()
-            stubs = _stub_defs(content) if ext == ".py" else _non_py_stubs(content, ext)
+            find = _stub_defs if ext == ".py" else lambda c: _non_py_stubs(c, ext)
+            # yalnız patch'in EKLEDİĞİ stub'lar reddedilir; dosyada önceden var olanlar sayılmaz
+            stubs = list((Counter(find(content)) - Counter(find(old or ""))).elements())
             if stubs:
                 return f"{path}: stub gövde tanımı yasak ({', '.join(stubs)})"
         if old and len(content) < 0.4 * len(old):
@@ -293,7 +276,6 @@ def validate(svc, patch: dict, cmd: str | None = None):
         cmd, err = load_validator(svc)
         if err:
             return False, err
-    from p1.indexer import find_files
     rel = [f["path"] for f in patch["files"] if f["op"] != "delete"]
     if "py_compile" in cmd and "{files}" in cmd:
         rel = [p for p in rel if p.endswith(".py")]
@@ -345,21 +327,36 @@ def _extract_json(text: str) -> dict:
         return json.loads(body)
     except json.JSONDecodeError:
         pass
+    try:  # küçük modeller string içine ham satır sonu koyar → strict=False bunu kabul eder
+        return json.loads(body, strict=False)
+    except json.JSONDecodeError:
+        pass
     # Onarım 1: klasik hata — docstring'deki """ kaçışsız → '''e çevir
     try:
-        return json.loads(body.replace('"""', "'''"))
+        return json.loads(body.replace('"""', "'''"), strict=False)
     except json.JSONDecodeError:
         pass
     # Onarım 2: model content'i JSON-string yerine `""" ... """` bloğu olarak açmış
-    i = body.find('"content"')
+    i = max(body.find('"content"'), body.find('"code"'))
     if i < 0:
-        raise ValueError("content alanı bulunamadı")
+        raise ValueError("content/code alanı bulunamadı")
     j = body.find('"""', i)
     k = body.rfind('"""')
-    if j < 0 or k <= j:
+    if j >= 0 and k > j:
+        middle = body[j + 3:k].strip("\n")
+        return json.loads(body[:j] + json.dumps(middle) + body[k + 3:], strict=False)
+    # Onarım 3: kod içindeki kaçırılmamış çift tırnaklar (f"{x["id"]}" vb.). Alan nesnedeki son alan
+    # ise değeri "son tırnağa kadar" al, içteki çıplak tırnakları kaçır.
+    q = body.find('"', body.find(":", i) + 1)
+    tail = re.search(r'"(\s*\}[\s\]\}]*)$', body)
+    if q < 0 or not tail or tail.start() <= q:
         raise ValueError("onarılabilir JSON kalıbı bulunamadı")
-    middle = body[j + 3:k].strip("\n")
-    return json.loads(body[:j] + json.dumps(middle) + body[k + 3:])
+    inner = re.sub(r'(?<!\\)"', r'\\"', body[q + 1:tail.start()])
+    try:
+        value = json.loads('"' + inner + '"', strict=False)
+        return json.loads(body[:q] + json.dumps(value) + body[tail.start() + 1:], strict=False)
+    except json.JSONDecodeError:
+        raise ValueError("onarılabilir JSON kalıbı bulunamadı")
 
 
 def _inventory(svc, intent, k=8):
@@ -367,6 +364,124 @@ def _inventory(svc, intent, k=8):
     chunks = retrieve(svc, intent, k)
     syms = build_symbols(svc)
     return chunks, syms
+
+
+# ----------------------------------------------------------------- ekleme modu
+SELF_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+\w+\(\s*self\b")
+
+
+def _find_anchor(tree, after: str):
+    """`after` = 'ad' ya da 'Sinif.ad' → (ast düğümü, aday adlar)."""
+    names, hits = [], []
+    want = after.split(".")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for m in node.body:
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    names.append(f"{node.name}.{m.name}")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(node.name)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                and node.name == want[-1]:
+            hits.append(node)
+    if len(want) == 2:  # Sinif.metot: yalnız o sınıfın gövdesindekini kabul et
+        cls = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == want[0]]
+        hits = [m for c in cls for m in c.body if getattr(m, "name", None) == want[1]]
+    return (hits[0] if hits else None), sorted(set(names))
+
+
+def _norm_anchor(after) -> str:
+    """'def remove(self, tid):' / 'class TaskStore:' / 'add()' → 'remove' / 'TaskStore' / 'add'."""
+    after = after.strip() if isinstance(after, str) else ""
+    m = re.match(r"^(?:async\s+)?(?:def|class)\s+(\w+)", after) \
+        or re.match(r"^([\w.]+)\s*(?:\(.*\))?\s*:?\s*$", after)
+    return m.group(1) if m else after
+
+
+def _insert_code(old: str, path: str, after, code: str) -> str:
+    """Mevcut dosyaya YALNIZ yeni kod ekler; dosyanın geri kalanı bayt-bayt korunur."""
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError("insert modu: 'code' boş olamaz")
+    code = textwrap.dedent(code.strip("\n")).rstrip()
+    lines = old.splitlines()
+    at, indent, gap = len(lines), 0, 2  # varsayılan: dosya sonu
+    raw_after = after.strip() if isinstance(after, str) else ""
+    after = raw_after if not path.endswith(".py") else _norm_anchor(after)
+    if path.endswith(".py"):
+        try:
+            tree = ast.parse(old)
+        except SyntaxError as exc:
+            raise ValueError(f"{path}: mevcut dosya ayrıştırılamıyor ({exc.msg})")
+        if after and after.upper() != "END":
+            node, names = _find_anchor(tree, after)
+            if node is None:
+                raise ValueError(f"insert_after bulunamadı: {after!r}; geçerli adlar: "
+                                 + ", ".join(names[:30]))
+            at, indent = node.end_lineno, node.col_offset
+            gap = 1 if indent else 2
+            if isinstance(node, ast.ClassDef) and SELF_DEF_RE.match(code.splitlines()[0]):
+                indent, gap = node.col_offset + 4, 1  # `self` metodu sınıfın İÇİNE girer
+        elif SELF_DEF_RE.match(code.splitlines()[0]):  # `self` metodu → son sınıfın sonuna
+            classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+            if classes:
+                at, indent, gap = classes[-1].end_lineno, classes[-1].col_offset + 4, 1
+    elif after and after.upper() != "END":
+        idx = [i for i, l in enumerate(lines) if l.strip() == after]
+        if not idx:
+            raise ValueError(f"insert_after satırı bulunamadı: {after!r}")
+        at, gap = idx[0] + 1, 1
+    pad = " " * indent
+    block = [(pad + l if l.strip() else "") for l in code.splitlines()]
+    new = lines[:at] + [""] * gap + block + lines[at:]
+    if at < len(lines) and lines[at].strip():  # sonraki blokla arasında boşluk
+        new[at + gap + len(block):at + gap + len(block)] = [""] * gap
+    out = "\n".join(new) + "\n"
+    if path.endswith(".py"):
+        try:
+            ast.parse(out)
+        except SyntaxError as exc:
+            raise ValueError(f"{path}: eklenen kod derlenmiyor: {exc.msg} (satır {exc.lineno})")
+    return out
+
+
+# mevcut kodu DEĞİŞTİRMEYİ gerektiren istekler: yalnız-ekleme "başarılı" görünür ama isteği karşılamaz
+REWRITE_INTENT_RE = re.compile(
+    r"\b(?:rename|replace|refactor)\w*|yeniden\s+adland\w*|yerine\s+koy\w*|\bdeğiştir\w*", re.I)
+
+
+def _expand_inserts(svc, patch, intent: str = ""):
+    """`modify` + insert_after/code → tam dosya içeriği. Nihai patch yine {path, op, content}."""
+    if not isinstance(patch, dict) or not isinstance(patch.get("files"), list):
+        return patch
+    if intent and REWRITE_INTENT_RE.search(intent) and any(
+            isinstance(f, dict) and "code" in f and not f.get("content") for f in patch["files"]):
+        raise ValueError("bu istek MEVCUT kodu değiştirmeyi gerektiriyor; insert_after/code yalnız "
+                         "ekler ve eski kodu bırakır — op=modify için TAM 'content' ver")
+    for f in patch["files"]:
+        if isinstance(f, dict) and f.get("op") == "create" and "code" in f \
+                and not f.get("content") and isinstance(f["code"], str):
+            f["content"] = f.pop("code").strip("\n") + "\n"  # create: code == tam içerik
+            f.pop("insert_after", None)
+            continue
+        if not (isinstance(f, dict) and f.get("op") == "modify" and "code" in f
+                and not f.get("content")):
+            continue
+        path = f.get("path")
+        if not isinstance(path, str) or not _inside_target(svc, path):
+            continue  # geçersiz yolu sanity reddeder
+        if not (svc.target / path).exists() and isinstance(f.get("code"), str):
+            # var olmayan dosyaya "ekleme" = yeni dosya oluşturma niyeti
+            f["op"], f["content"] = "create", textwrap.dedent(f.pop("code").strip("\n")).rstrip() + "\n"
+            f.pop("insert_after", None)
+            continue
+        if not (svc.target / path).is_file():
+            continue
+        old = (svc.target / path).read_text(encoding="utf-8", errors="replace")
+        f["content"] = _insert_code(old, path, f.get("insert_after"), f["code"])
+        f.pop("code", None)
+        f.pop("insert_after", None)
+    return patch
 
 
 GEN_PROMPT = """KOD ASİSTANI. Kullanıcı isteği için YAPISAL JSON PATCH üret.
@@ -377,12 +492,19 @@ markdown yok, açıklama yok, kod çiti yok, diff yok.
 {{"summary": "<kısa açıklama>", "files": [
   {{"path": "<hedefe göreli yol>", "op": "create|modify|delete", "content": "<TAM dosya içeriği>"}}
 ]}}
+MEVCUT dosyaya YENİ fonksiyon/metot EKLEMEK için "content" yerine şunu ver:
+  {{"path": "<yol>", "op": "modify", "insert_after": "<mevcut fonksiyon/metot/sınıf adı ya da END>",
+    "code": "<YALNIZCA eklenecek yeni kod>"}}
 
 KURALLAR:
-- op=modify: dosyanın TAM yeni içeriğini ver (eskisiyle birleştirilmiş hal).
+- insert_after + code YALNIZ yeni kod eklemek içindir; yeniden adlandırma/değiştirme/silme için
+  KULLANMA (eski kod kalır) — onlarda tam "content" ver.
+- Yeni kod eklemek için insert_after + code TERCİH EDİLİR: dosyanın geri kalanını yeniden YAZMA
+  (kopyalama hatası yapılır). "code" yalnız yeni bloğu içerir; girintiyi sistem ayarlar.
+- op=modify (mevcut satırları DEĞİŞTİRMEN gerekiyorsa): dosyanın TAM yeni içeriğini ver (eskisiyle birleştirilmiş hal).
   "TAM DOSYA" bölümündeki gerçek metinden başla: import'lar ve üst bilgiler
   dosya başından ASLA düşmez; yalnızca istenen değişikliği yap.
-- op=create: dosya mevcut OLMAMALI; tam ve işlevsel içerik.
+- op=create: dosya mevcut OLMAMALI; "content" alanında tam ve işlevsel içerik (insert_after/code KULLANMA).
 - op=delete: content "" olsun.
 - Stub gövde (pass/.../return None), placeholder, TODO yasaktır.
 - En fazla 3 dosya.
@@ -443,21 +565,13 @@ def generate(svc, intent: str, history: list, k: int = 8) -> dict:
     prompt = GEN_PROMPT.format(code=code, intent=intent, history=notes)
     raw = _ollama_raw(prompt)
     try:
-        return _extract_json(raw)
+        patch = _extract_json(raw)
     except Exception as first_err:
         # JSON kaçış hatası tipik; tek seferlik "sadece JSON'u düzelt" çağrısı
         fix = ("Aşağıdaki çıktı geçersiz JSON: " + str(first_err) +
                "\nYalnızca DÜZELTİLMİŞ geçerli JSON'u döndür (başka hiçbir metin yok):\n" + raw)
-        raw2 = _ollama_raw(fix)
-        return _extract_json(raw2)
-
-
-def _call_generate(svc, intent: str, history: list, k: int) -> dict:
-    params = list(inspect.signature(generate).parameters.values())
-    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
-    if has_varargs or len(params) >= 4:
-        return generate(svc, intent, history, k)
-    return generate(svc, intent, history)
+        patch = _extract_json(_ollama_raw(fix))
+    return _expand_inserts(svc, patch, intent)
 
 
 # ----------------------------------------------------------------- döngü
@@ -478,7 +592,7 @@ def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER, k: int = 8) -> di
             a = {"n": i, "generation": {"ok": False}, "sanity": None,
                  "apply": None, "validation": None, "rolled_back": False}
             try:
-                patch = _call_generate(
+                patch = generate(
                     svc, intent,
                     [x.get("error", "") for x in attempts if x.get("error")], k)
                 a["generation"] = {"ok": True, "patch": patch, "summary": patch.get("summary")}

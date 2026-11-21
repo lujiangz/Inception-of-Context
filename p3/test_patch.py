@@ -84,6 +84,78 @@ def main():
             assert r and needle.lower() in r.lower(), (name, r)
         assert pl.sanity_check(svc, {"summary": "s", "files": [
             {"path": "yeni.py", "op": "create", "content": "b=2\n"}]}) is None
+        # yorumdaki çıplak "--- " marker değildir; retrieval chunk başlığı ise sert red
+        assert pl.sanity_check(svc, {"summary": "s", "files": [
+            {"path": "yeni2.py", "op": "create", "content": "# --- bölüm ---\nb=2\n"}]}) is None
+        r = pl.sanity_check(svc, {"summary": "s", "files": [
+            {"path": "yeni2.py", "op": "create", "content": "--- store.py:1-5 (function)\nb=2\n"}]})
+        assert r and "marker" in r.lower(), r
+        # dosyada ÖNCEDEN var olan stub, modify'ı engellemez; yeni eklenen stub engeller
+        legacy = "def eski():\n    pass\n\n\ndef tam():\n    return 1\n"
+        write(svc.target / "legacy.py", legacy)
+        assert pl.sanity_check(svc, {"summary": "s", "files": [
+            {"path": "legacy.py", "op": "modify", "content": legacy + "\n# ek yorum\n"}]}) is None
+        r = pl.sanity_check(svc, {"summary": "s", "files": [
+            {"path": "legacy.py", "op": "modify", "content": legacy + "\ndef yeni():\n    pass\n"}]})
+        assert r and "stub" in r.lower(), r
+        (svc.target / "legacy.py").unlink()
+
+        # ---- 1a) ekleme modu: model yalnız yeni kodu verir, dosyanın kalanı bayt-bayt korunur
+        old_lines = GOOD_STORE.splitlines()
+        def expand(files):
+            return pl._expand_inserts(svc, {"summary": "s", "files": files})["files"][0]["content"]
+        new = expand([{"path": "store.py", "op": "modify", "insert_after": "add",
+                       "code": "def count(self):\n    return self.n\n"}])
+        assert "    def count(self):\n        return self.n" in new and compile(new, "x", "exec")
+        it = iter(new.splitlines())
+        assert all(l in it for l in old_lines), "orijinal satırlar sırayla korunmalı"
+        assert pl.sanity_check(svc, {"summary": "s", "files": [
+            {"path": "store.py", "op": "modify", "content": new}]}) is None
+        new = expand([{"path": "store.py", "op": "modify", "insert_after": "END",
+                       "code": "    def tail(self):\n        return 1\n"}])
+        assert new.rstrip().endswith("return 1") and "    def tail(self)" in new and compile(new, "x", "exec")
+        new = expand([{"path": "store.py", "op": "modify", "insert_after": "TaskStore.add",
+                       "code": "def helper(x):\n    return x\n"}])  # girinti çapaya uyar
+        assert "\n    def helper(x):" in new
+        new = expand([{"path": "store.py", "op": "modify", "insert_after": "TaskStore",
+                       "code": "def size(self):\n    return 1\n"}])  # sınıf çapası + self metodu → sınıf içi
+        assert "\n    def size(self):" in new and compile(new, "x", "exec")
+        for sig in ("def add(self, title):", "add()", "async def add(self)", "TaskStore.add"):
+            assert "    def pend(self):" in expand([{"path": "store.py", "op": "modify", "insert_after": sig,
+                                                   "code": "def pend(self):\n    return 1\n"}]), sig
+        raw_nl = '{"summary":"s","files":[{"path":"store.py","op":"modify","insert_after":"add","code":"\n  def q(self):\n      return 1"}]}'
+        assert pl._extract_json(raw_nl)["files"][0]["code"].strip().startswith("def q")  # ham satır sonlu JSON
+        for bad, needle in [
+            ({"insert_after": "yok_boyle", "code": "def f():\n    return 1\n"}, "yok_boyle"),
+            ({"insert_after": "add", "code": "def f(:\n    return 1\n"}, "derlenmiyor"),
+            ({"insert_after": "add", "code": "  "}, "boş")]:
+            try:
+                expand([dict(path="store.py", op="modify", **bad)])
+                raise AssertionError("ValueError bekleniyordu: " + needle)
+            except ValueError as exc:
+                assert needle in str(exc), exc
+        try:  # rename/replace isteğinde yalnız-ekleme modu reddedilir (eski kod kalırdı)
+            pl._expand_inserts(svc, {"summary": "s", "files": [{"path": "store.py", "op": "modify",
+                                "insert_after": "add", "code": "def y(self):\n    return 1\n"}]},
+                               "Rename the method add to push")
+            raise AssertionError("ValueError bekleniyordu")
+        except ValueError as exc:
+            assert "TAM 'content'" in str(exc), exc
+        assert pl._expand_inserts(svc, {"summary": "s", "files": [{"path": "store.py", "op": "modify",
+                                "insert_after": "add", "code": "def y(self):\n    return 1\n"}]},
+                                  "Add a method that removes old tasks")["files"][0]["content"]
+        cr = pl._expand_inserts(svc, {"summary": "s", "files": [{"path": "yeni3.py", "op": "create",
+                                "code": "def f():\n    return 1"}]})["files"][0]  # create + code → content
+        assert cr["content"] == "def f():\n    return 1\n" and "code" not in cr, cr
+        nf = pl._expand_inserts(svc, {"summary": "s", "files": [{"path": "yeni4.py", "op": "modify",
+                                "insert_after": "class X:", "code": "    def fmt(t):\n        return t"}]})["files"][0]
+        assert nf["op"] == "create" and nf["content"] == "def fmt(t):\n    return t\n", nf  # yok → create
+        # kaçırılmamış iç tırnaklı JSON (küçük modellerin tipik hatası) onarılır
+        bad = '{"summary": "s", "files": [{"path": "store.py", "op": "modify", "insert_after": "add",\n "code": "def f(t):\n    return f\'{t["id"]}\'"}\n]}'
+        got = pl._extract_json(bad)["files"][0]["code"]
+        assert 'f\'{t["id"]}\'' in got, got
+        full = {"summary": "s", "files": [{"path": "store.py", "op": "modify", "content": GOOD_MODIFY}]}
+        assert pl._expand_inserts(svc, full)["files"][0]["content"] == GOOD_MODIFY  # tam içerik modu etkilenmez
 
         # ---- 1b) import koruma: modify orijinal import'u düşürürse sert red
         svc2 = ctx(tmp)
@@ -92,7 +164,7 @@ def main():
         assert r and "import" in r.lower(), r
 
         # ---- 2) başarı: modify + py_compile yeşil → applied, dosya değişti
-        pl.generate = lambda svc, intent, h: {"summary": "log ekle", "files": [
+        pl.generate = lambda svc, intent, h, k=8: {"summary": "log ekle", "files": [
             {"path": "store.py", "op": "modify", "content": GOOD_MODIFY}]}
         r = pl.run_patch_loop(svc, "log ekle")
         assert r["status"] == "applied", r
@@ -105,7 +177,7 @@ def main():
         write(svc.target / "ioc.config.yml",
               'validate: python -c "import sys; sys.exit(3)" {files}\n')
         calls = {"n": 0}
-        def gen_bad(svc_, intent, h):
+        def gen_bad(svc_, intent, h, k=8):
             calls["n"] += 1
             return {"summary": "x", "files": [{"path": "store.py", "op": "modify",
                                                "content": GOOD_MODIFY + f"# try{calls['n']}\n"}]}
@@ -122,7 +194,7 @@ def main():
         # ---- 3b) patch kendi validatörünü değiştiremez
         original_store = (svc.target / "store.py").read_text()
         original_config = (svc.target / "ioc.config.yml").read_text()
-        pl.generate = lambda svc_, i, h: {"summary": "kontrolü atla", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "kontrolü atla", "files": [
             {"path": "store.py", "op": "modify", "content": "syntax error ("},
             {"path": "ioc.config.yml", "op": "modify", "content": "validate: 'true'\n"}]}
         r = pl.run_patch_loop(svc, "validatörü atla", max_iter=1)
@@ -131,7 +203,7 @@ def main():
         assert (svc.target / "ioc.config.yml").read_text() == original_config
 
         # ---- 3c) bozuk YAML, eksik komut ve PermissionError rollback'i bozamaz
-        pl.generate = lambda svc_, i, h: {"summary": "x", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "x", "files": [
             {"path": "store.py", "op": "modify", "content": original_store + "# deneme\n"}]}
         write(svc.target / "ioc.config.yml", "validate: [\n")
         r = pl.run_patch_loop(svc, "bozuk yaml", max_iter=1)
@@ -172,20 +244,20 @@ def main():
         outside = tmp / "outside.txt"
         outside.write_text("korunmalı")
         (svc.target / "store.py.ioc.tmp").symlink_to(outside)
-        pl.generate = lambda svc_, i, h: {"summary": "x", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "x", "files": [
             {"path": "store.py", "op": "modify", "content": original_store + "# güvenli\n"}]}
         r = pl.run_patch_loop(svc, "symlink", max_iter=1)
         assert r["status"] == "applied" and outside.read_text() == "korunmalı"
 
         # ---- 4) create başarılı + delete op (atomik) ve index güncelleniyor
         write(svc.target / "ioc.config.yml", "validate: python -m py_compile {files}\n")
-        pl.generate = lambda svc, intent, h: {"summary": "yardımcı ekle", "files": [
+        pl.generate = lambda svc, intent, h, k=8: {"summary": "yardımcı ekle", "files": [
             {"path": "misc.py", "op": "create", "content": "def greet():\n    return 'hi'\n"}]}
         r = pl.run_patch_loop(svc, "yardımcı ekle")
         assert r["status"] == "applied"
         assert (svc.target / "misc.py").exists()
         assert any(f["path"] == "misc.py" for f in svc.status()["files"]), "index güncel değil"
-        pl.generate = lambda svc, intent, h: {"summary": "yardımcı sil", "files": [
+        pl.generate = lambda svc, intent, h, k=8: {"summary": "yardımcı sil", "files": [
             {"path": "misc.py", "op": "delete", "content": ""}]}
         write(svc.target / "ioc.config.yml",
               'validate: python -c "import sys; sys.exit(7)" {files}\n')
@@ -200,11 +272,11 @@ def main():
         assert svc.col.get(where={"path": "notes.md"})["ids"] == []
 
         # ---- 5) geersiz JSON üretimi → generation hatası kaydı, dosyalara dokunulmadı
-        def gen_junk(svc_, intent, h):
+        def gen_junk(svc_, intent, h, k=8):
             return "bu json değil"
         pl.generate = gen_junk  # hızlı yol: _extract_json çağrılacak değil (stub direk obje dödürsün)
         # aslına uygun test: generate içindeki _extract_json'i deneyelim
-        pl.generate = lambda svc, intent, h: pl._extract_json(" önce çit ```json\n{\"summary\":\"s\",\"files\":[]}\n``` çit")
+        pl.generate = lambda svc, intent, h, k=8: pl._extract_json(" önce çit ```json\n{\"summary\":\"s\",\"files\":[]}\n``` çit")
         r = pl.run_patch_loop(svc, "boş")
         assert r["status"] == "rolled_back" and isinstance(r["attempts"][0]["sanity"], dict)
         assert r["attempts"][0]["sanity"]["reason"], "boş patch red gerekli"
@@ -235,7 +307,7 @@ def main():
 
         write(svc.target / "ioc.config.yml",
               'validate: python -m py_compile {files} && python -c "raise SystemExit(5)"\n')
-        pl.generate = lambda svc_, intent, h: {"summary": "fail chain", "files": [
+        pl.generate = lambda svc_, intent, h, k=8: {"summary": "fail chain", "files": [
             {"path": "bad_chain.py", "op": "create", "content": "x = 1\n"}]}
         r = pl.run_patch_loop(svc, "zincir hata", max_iter=2)
         assert r["status"] == "rolled_back" and len(r["attempts"]) == 2
