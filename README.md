@@ -5,6 +5,27 @@ Kod tabanı AST bazlı parçalara ayrılıp ChromaDB'ye gömülür; sorular yere
 cevaplanır; "add a method X" gibi intent'ler yapısal JSON patch'e çevrilip uygulanır,
 `ioc.config.yml` doğrulayıcısıyla (validator) kontrol edilir, gerektiğinde birebir geri alınır.
 
+## Quick start (English)
+
+Everything runs locally (Ollama + ChromaDB); no remote LLM is ever called.
+
+```bash
+# Docker (isolated, one command) — needs Docker only
+make up            # http://localhost:8050  (first run downloads ~4 GB of model weights)
+make down          # stop; volumes (weights) are kept
+
+# Native (macOS / Linux; Windows: use WSL2 or Docker)
+python3.11 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+ollama pull qwen2.5:3b && ollama pull qwen2.5-coder:3b
+make api           # http://localhost:8000 — Overview / Files / Ask & Retrieve / Patch Loop
+make test          # self-checks, no Ollama needed
+```
+
+Servers listen on `127.0.0.1` only (the API is unauthenticated and can write to the target).
+The rest of this README is in Turkish.
+
+---
+
 ## Repo yapısı
 
 ```
@@ -22,7 +43,7 @@ retrieval/sembol modülünü kullanır (API sunucusunun açık olması gerekmez)
 
 ---
 
-## 1) Yerel çalıştırma (macOS / Linux / Windows)
+## 1) Yerel çalıştırma (macOS / Linux; Windows için WSL2 veya Docker)
 
 ### Ön gereksinimler
 
@@ -64,6 +85,9 @@ make patch        # CLI: tek intent çalıştırır, JSON sonucunu yazdırır
 ```
 
 Makefile `.venv`'i otomatik bulur; elle `PYTHON=` vermek gerekmez.
+Sunucular yalnız `127.0.0.1`'de dinler (API kimlik doğrulamasızdır, hedefe yazabilir); farklı
+adres için `python p2/server.py demo --host <adres>`. Modeller `IOC_LLM_MODEL` (soru-cevap) ve
+`IOC_PATCH_MODEL` (patch) ortam değişkenleriyle değiştirilebilir; dashboard ikisini de gösterir.
 Ollama farklı bir adresteyse: `OLLAMA_HOST=http://host:port make api`.
 Sunucu Ctrl+C ile durur; `.chromadb` kalıcıdır (yeniden açılışta sıfırdan indekslenmez).
 
@@ -78,9 +102,11 @@ make down         # container'ları siler (volume'lar korunur)
 make down-all     # tam silme: volume'lar da silinir → ağırlıklar yeniden indirilir
 ```
 
-- İlk `make up` ~1-2 dk sürer (`Dockerfile` imaj kurulumu + ONNX indirmesi; imaj ve volume'lar cache'de kalır).
+- İlk `make up` ~1-2 dk sürer (imaj kurulumu); embedding (ONNX) modeli ilk indekslemede indirilip
+  volume'da kalır, LLM ağırlıkları `make up` içinde çekilir.
   Sonraki açılışlar hızlıdır ve ağırlıklar indirildikten sonra sistem tamamen çevrimdışı çalışır.
-- Tarayıcı: **http://localhost:8050** (yerel çalıştırmadaki 8000'den farklıdır).
+- Tarayıcı: **http://localhost:8050** (yerel çalıştırmadaki 8000'den farklıdır). Port yalnız
+  `127.0.0.1`'e yayınlanır (`docker-compose.yml`).
 - ioc container'ı Ollama'ya iç ağdan `http://ollama:11434` ile bağlanır; host tarafı 11435'te
   yayınlanır (yerel Ollama 11434'te çalışıyorsa çakışma olmaz).
 - Container kendi indeksini `IOC_DB_PATH=/app/.chromadb-docker` altında tutar; host'taki
@@ -113,6 +139,21 @@ Volume adlarını görmek için: `docker volume ls | grep ollama` (ad, klasör a
 Testler: `make test` (hepsi) · `make test-p1` · `make test-p2` · `make test-p3` · `make test-bonus`.
 
 ---
+
+### Doğrulama zinciri (`demo/ioc.config.yml`)
+
+Patch'ler önce `py_compile` ile derlenir, sonra `demo/test_store.py` birim testleri koşar; herhangi
+bir adım başarısızsa patch birebir geri alınır. Aynı anda yalnız bir gerçek patch döngüsü çalışır
+(ikincisi `409` döner); dry-run buna takılmaz.
+
+### Patch üretim protokolü
+
+Nihai patch her zaman `{summary, files:[{path, op, content}]}` (tam dosya içeriği) biçimindedir.
+Küçük (3B) modeller mevcut dosyayı baştan yazarken kopyalama hatası yaptığından, **yeni kod
+eklerken** model yalnızca `{"op":"modify","insert_after":"<fonksiyon/metot/sınıf adı|END>","code":"…"}`
+verir; tam dosya içeriğini sistem birleştirir (dosyanın geri kalanı bayt-bayt korunur, girinti
+ayarlanır, sonuç derlenemiyorsa model hata geri beslemesiyle yeniden dener). Mevcut satırları
+değiştirmek (rename vb.) için model hâlâ tam `content` verir.
 
 ## 4) API uçları (P2+P3, :8000 yerel / :8050 Docker)
 
