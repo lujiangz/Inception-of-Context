@@ -15,15 +15,17 @@ def main():
     ap = argparse.ArgumentParser(description="IoC P2: Architect API + RAG + dashboard")
     ap.add_argument("target", help="hedef dizin")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="dinlenen adres (varsayılan: yalnız yerel; container için 0.0.0.0)")
     ap.add_argument("--db", default=None, help="chromadb konumu (varsayılan: hedefin kardeşi .chromadb)")
     a = ap.parse_args()
 
     svc = IndexService(a.target, a.db)
     start_observer(svc.target, svc.dirty.set)
     svc.watch()
-    print(f"Architect API + dashboard: http://localhost:{a.port}")
+    print(f"Architect API + dashboard: http://{a.host}:{a.port}")
     import uvicorn
-    uvicorn.run(build_app(svc), host="0.0.0.0", port=a.port, log_level="warning")
+    uvicorn.run(build_app(svc), host=a.host, port=a.port, log_level="warning")
 
 
 if __name__ == "__main__":

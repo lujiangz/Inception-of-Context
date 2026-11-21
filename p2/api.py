@@ -7,6 +7,8 @@ import json
 import os
 import re
 import sys
+import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 import httpx
@@ -21,6 +23,11 @@ from p1.indexer import IndexService, LLM_MODEL
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")  # compose'da: http://ollama:11434
 ASK_TIMEOUT = 300.0
+
+# Python dışı sembol regex'leri yalnız bu uzantılarda çalışır (md/yml/json düzyazısı sahte sembol üretmesin)
+CODE_EXT = {".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".rs", ".c", ".h", ".cpp", ".cs",
+            ".kt", ".swift", ".php", ".scala"}
+_patch_busy = threading.Lock()  # aynı anda tek gerçek patch döngüsü (snapshot/rollback yarışmasın)
 
 DEF_RE = re.compile(r"^\s*(?:(?:async\s+)?def\s+(\w+)|class\s+(\w+))")
 NON_PY_DEF_RE = re.compile(
@@ -65,10 +72,13 @@ def build_symbols(svc):
     İsim soruları modelden ÖNCE burada çözülür (halüsinasyon koruması)."""
     syms = {}
     for _, (doc, meta) in _corpus(svc).items():
+        ext = Path(meta["path"]).suffix.lower()
+        if ext != ".py" and ext not in CODE_EXT:
+            continue
         for n, line in enumerate(doc.splitlines()):
-            m = DEF_RE.match(line)
+            m = DEF_RE.match(line) if ext == ".py" else None
             is_class = bool(m and m.group(2))
-            if not m:
+            if not m and ext != ".py":
                 m = NON_PY_DEF_RE.match(line) or TYPED_DEF_RE.match(line)
             if m:
                 name = next(g for g in m.groups() if g)
@@ -99,7 +109,8 @@ def retrieve(svc, intent: str, k: int, file: str | None = None):
         return []
     k = max(1, min(int(k), 20))
     limit = min(len(corpus), max(4 * k, 20))
-    q = svc.col.query(query_texts=[intent], n_results=len(full_corpus))
+    with (getattr(svc, "lock", None) or nullcontext()):  # eşzamanlı istek/watcher yazımıyla çakışmasın
+        q = svc.col.query(query_texts=[intent], n_results=len(full_corpus))
     cand = [i for i in q["ids"][0] if i in corpus][:limit]
     sim = {i: 1.0 - d for i, d in zip(q["ids"][0], q["distances"][0]) if i in corpus}
     toks = re.findall(r"\w+", intent.lower())
@@ -281,28 +292,28 @@ def build_app(svc: IndexService) -> FastAPI:
     async def index():
         return HTMLResponse(HTML)
 
-    async def status():
+    def status():
         return svc.status()
 
-    async def files():
+    def files():
         st = svc.status()
         return {"target": st["target"], "files": st["files"]}
 
-    async def file_content(path: str):
+    def file_content(path: str):
         try:
             content = svc.read_file(path)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         return {"path": path, "content": content}
 
-    async def chunks(page: int = 1, size: int = 20, path: str | None = None):
+    def chunks(page: int = 1, size: int = 20, path: str | None = None):
         return svc.list_chunks(page=page, size=size, path=path)
 
-    async def context(q: Q):
+    def context(q: Q):
         return {"query": q.intent, "k": q.k,
                 "results": retrieve(svc, q.intent, q.k, file=q.file)}
 
-    async def ask(q: Q):
+    def ask(q: Q):
         det = resolve_deterministic(svc, q.intent, q.file)
         if det:
             return det
@@ -336,8 +347,10 @@ def build_app(svc: IndexService) -> FastAPI:
             gen(), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-    async def patch_run(q: PatchReq):  # P3: üret → sanity → apply → validate → rollback
+    def patch_run(q: PatchReq):  # P3: üret → sanity → apply → validate → rollback
         from p3.patch_loop import run_patch_loop
+        # `def` handler: FastAPI threadpool'unda koşar → dakikalarca süren üretim event loop'u
+        # (SSE, dashboard, /status) bloklamaz.
         k = max(1, min(int(q.k), 20))
         max_iter = max(1, min(int(q.max_attempts), 3))
         if q.dry_run:  # bonus 2: diske dokunmadan önizleme (bonus/dryrun.py)
@@ -346,7 +359,12 @@ def build_app(svc: IndexService) -> FastAPI:
             except ImportError:
                 raise HTTPException(503, "dry-run bonus'u kurulu değil (bonus/dryrun.py yok)")
             return run_dry_run(svc, q.intent, max_iter=max_iter, k=k)
-        return run_patch_loop(svc, q.intent, max_iter=max_iter, k=k)
+        if not _patch_busy.acquire(blocking=False):
+            raise HTTPException(409, "başka bir patch döngüsü çalışıyor; bitmesini bekleyin")
+        try:
+            return run_patch_loop(svc, q.intent, max_iter=max_iter, k=k)
+        finally:
+            _patch_busy.release()
 
     # kanonik adlar + P1 uyumlu /api/* takma adları
     for get in [(index, "/", "/"), (status, "/status", "/api/status"),

@@ -20,6 +20,7 @@ def main():
     ap.add_argument("--serve", action="store_true", help="watch + dashboard")
     ap.add_argument("--db", default=None, help="chromadb konumu (varsayılan: hedefin kardeşi .chromadb)")
     ap.add_argument("--port", type=int, default=8050)
+    ap.add_argument("--host", default="127.0.0.1", help="dinlenen adres (varsayılan: yalnız yerel)")
     a = ap.parse_args()
 
     svc = IndexService(a.target, a.db)
@@ -31,7 +32,7 @@ def main():
 
     if a.serve:
         from dashboard import serve
-        serve(svc, a.port)
+        serve(svc, a.port, a.host)
         return
     if a.watch:
         start_observer(svc.target, svc.dirty.set)

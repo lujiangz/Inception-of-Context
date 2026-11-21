@@ -123,7 +123,7 @@ function render(st){
   document.getElementById('stats').innerHTML =
     tile('indexed chunks', st.chunks) + tile('files', st.files.length) +
     tile('target', st.target) +
-    tile('embedding', (st.embedding_model||'').split(' ')[0]) + tile('LLM', st.llm_model);
+    tile('embedding', (st.embedding_model||'').split(' ')[0]) + tile('LLM (Q&A)', st.llm_model) + tile('LLM (patch)', st.patch_model||'-');
   document.getElementById('files').innerHTML = st.files.map(x =>
     '<tr class="pick" data-p="'+esc(x.path)+'"><td>'+esc(x.path)+'</td><td class="num">'+x.chunks+'</td></tr>').join('');
   document.querySelectorAll('#files tr.pick').forEach(tr=>{
@@ -442,13 +442,13 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-def serve(svc, port=8050):
+def serve(svc, port=8050, host="127.0.0.1"):
     from indexer import start_observer
     start_observer(svc.target, svc.dirty.set)
     svc.watch()
-    httpd = ThreadingHTTPServer(("", port), Handler)
+    httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.svc = svc
-    print(f"Dashboard -> http://localhost:{port}  (Ctrl+C to quit)")
+    print(f"Dashboard -> http://{host}:{port}  (Ctrl+C to quit)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

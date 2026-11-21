@@ -21,7 +21,7 @@ def reindex(svc) -> list:
 
 
 def register_reindex(app, svc):
-    async def reindex_route():
+    def reindex_route():  # threadpool: tam reindex event loop'u bloklamaz
         return {"reindexed": True, "touched": reindex(svc),
                 "chunks": svc.col.count(), "status": svc.status()}
 

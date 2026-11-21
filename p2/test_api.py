@@ -170,6 +170,11 @@ def main():
         assert "`delete_all`" in r.json()["answer"], r.json()
         r = c.post("/ask", json={"intent": "Does demo have a whisper function?"})
         assert r.json()["used_model"] is False and "`whisper`" in r.json()["answer"], r.json()
+        # md/yml düzyazısı sahte sembol üretmez
+        write(target / "prose.md", "function returns the total\n\nclass diagram below\n")
+        svc.update_diff()
+        r = c.post("/ask", json={"intent": "returns fonksiyonu var mı?"})
+        assert r.json()["used_model"] is False and "Hayır" in r.json()["answer"], r.json()
         r = c.post("/context", json={"intent": "return", "k": 5, "file": "a/util.py"})
         assert all(x["path"] == "a/util.py" for x in r.json()["results"]), r.json()
 
