@@ -1,7 +1,8 @@
-chromadb>=1.0
-watchdog
-fastapi
-uvicorn
-rank_bm25
-httpx
-pyyaml
+# Üst sınırlar kasıtlı: değerlendiricinin makinesinde sonradan çıkan major sürüm projeyi kırmasın.
+chromadb>=1.0,<2
+watchdog>=4,<8
+fastapi>=0.110,<1
+uvicorn>=0.29,<1
+rank_bm25>=0.2.2,<0.3
+httpx>=0.27,<1
+pyyaml>=6,<7

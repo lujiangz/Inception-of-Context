@@ -1,4 +1,4 @@
-.PHONY: up down down-all status index watch dashboard api patch test tests test-p1 test-p2 test-p3 test-bonus ollama clean
+.PHONY: up down down-all status index watch dashboard api patch test test-p1 test-p2 test-p3 test-bonus ollama clean
 
 # .venv varsa otomatik kullan (elle PYTHON=... geçmeye gerek yok)
 VENV_PY := $(wildcard .venv/bin/python)

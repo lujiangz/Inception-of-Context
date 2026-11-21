@@ -1,4 +1,5 @@
-# IoC validatör komutu (P3 patch döngüsünde kullanılır; demo uzantısı seçimidir)
-validate: python -m py_compile {files}
+# IoC doğrulama zinciri (P3 patch döngüsü): önce derleme, sonra birim testleri.
+# Herhangi bir adım başarısız olursa patch geri alınır.
+validate: python -m py_compile {files} && python -m unittest discover -s . -p "test_*.py"
 skip:
   - tasks.json

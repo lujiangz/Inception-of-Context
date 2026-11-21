@@ -1,7 +1,7 @@
 services:
   ollama: # lokal LLM (P2+P3'te kullanılır; ağırlıklar named volume'da, repo'ya yazılmaz)
     image: ollama/ollama
-    ports: ["11435:11434"] # host:11435 — native Ollama 11434'i tuttuğu için çakışmasın
+    ports: ["127.0.0.1:11435:11434"] # host:11435 — native Ollama 11434'i tuttuğu için çakışmasın
     volumes: ["ollama:/root/.ollama"]
 
   ioc: # Architect API + RAG + Patch + dashboard, watcher ile aynı süreçte
@@ -10,13 +10,12 @@ services:
     volumes:
       - "./:/app"
       - "chroma-cache:/root/.cache/chroma" # ONNX embedding modeli ilk indirmede kalır
-    ports: ["8050:8050"]
+    ports: ["127.0.0.1:8050:8050"] # yalnız yerel makineden erişim (API kimlik doğrulamasızdır)
     environment:
       OLLAMA_HOST: http://ollama:11434
       IOC_DB_PATH: /app/.chromadb-docker # container kendi indeks kalıcılığı — host .chromadb ile çakışmasın
       ANONYMIZED_TELEMETRY: "False"
     depends_on: [ollama]
-    command: python p2/server.py demo --port 8050
 
 volumes:
   ollama:

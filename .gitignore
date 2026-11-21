@@ -23,6 +23,7 @@ __pycache__/
 .mypy_cache/
 
 # çalışma zamanı kalıntıları
+en.subject.pdf
 demo/tasks.json
 *.ioc.tmp
 .DS_Store
