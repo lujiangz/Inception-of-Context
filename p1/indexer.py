@@ -14,7 +14,8 @@ from chromadb.config import Settings
 import yaml
 
 EMBEDDING_MODEL = "all-MiniLM-L6-v2 (chromadb default ONNX)"  # yerel; ilk indirmeden sonra offline
-LLM_MODEL = "qwen2.5:3b"  # Ollama üzerinden lokal; gerçek kullanım P2'de, dashboard'da gösterilir
+LLM_MODEL = os.environ.get("IOC_LLM_MODEL", "qwen2.5:3b")  # soru-cevap (P2); Ollama üzerinden lokal
+PATCH_MODEL = os.environ.get("IOC_PATCH_MODEL", "qwen2.5-coder:3b")  # patch üretimi (P3)
 
 SKIP_DIRS = {"node_modules", ".git", "dist", "build", "venv", ".venv", "__pycache__",
              ".chromadb", ".pytest_cache", ".mypy_cache", ".idea", ".vscode", "target"}
@@ -186,13 +187,29 @@ class IndexService:
                 return False  # içerik birebir aynı → dokunma
             text = data.decode("utf-8", "replace")
             chunks = chunk_text(text, path.suffix.lower())
-            self.col.delete(where={"path": rel})
-            if chunks:
-                self.col.add(
-                    ids=[f"{rel}:{i}" for i in range(len(chunks))],
-                    documents=[c[3] for c in chunks],
-                    metadatas=[{"path": rel, "kind": c[0], "start": c[1], "end": c[2],
-                                "hash": sha16(c[3].encode())} for c in chunks])
+            # chunk id'si içerik hash'inden türer: dosyada değişmeyen chunk yeniden gömülmez,
+            # yalnız yeni/değişen chunk'lar eklenir, kaybolanlar silinir.
+            seen, new = {}, []
+            for c in chunks:
+                ch = sha16(c[3].encode())
+                n = seen[ch] = seen.get(ch, -1) + 1
+                new.append((f"{rel}:{ch}:{n}", ch, c))
+            old_ids = set(self.col.get(where={"path": rel}, include=[])["ids"])
+            new_ids = {cid for cid, _, _ in new}
+            stale = sorted(old_ids - new_ids)
+            if stale:
+                self.col.delete(ids=stale)
+            fresh = [t for t in new if t[0] not in old_ids]
+            kept = [t for t in new if t[0] in old_ids]
+
+            def meta(ch, c):
+                return {"path": rel, "kind": c[0], "start": c[1], "end": c[2], "hash": ch}
+            if fresh:
+                self.col.add(ids=[t[0] for t in fresh], documents=[t[2][3] for t in fresh],
+                             metadatas=[meta(t[1], t[2]) for t in fresh])
+            if kept:  # içerik aynı; yalnız satır aralığı kaymış olabilir (gömme yenilenmez)
+                self.col.update(ids=[t[0] for t in kept],
+                                metadatas=[meta(t[1], t[2]) for t in kept])
             was = (old or {}).get("chunks", 0)
             self.state[rel] = {"hash": h, "chunks": len(chunks)}
             if not silent and (was or chunks):
@@ -258,6 +275,7 @@ class IndexService:
             "files": files,
             "embedding_model": EMBEDDING_MODEL,
             "llm_model": LLM_MODEL,
+            "patch_model": PATCH_MODEL,
             "events": list(self.events)[-50:][::-1],
         }
 

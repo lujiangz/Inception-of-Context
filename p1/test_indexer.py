@@ -56,6 +56,16 @@ def main():
         per = {f["path"]: f["chunks"] for f in svc.status()["files"]}
         assert per == {"calc.py": 6, "config/settings.yml": 2, "notes.md": 2}, per
 
+        # chunk-seviyesi artımlılık: değişmeyen chunk'ın id'si korunur (yeniden gömülmez)
+        ids_before = set(svc.col.get(where={"path": "calc.py"}, include=[])["ids"])
+        (target / "calc.py").write_text(PY + "\ndef mul(a, b):\n    return a * b\n\n\ndef div(a, b):\n    return a / b\n")
+        assert svc.update_diff() == ["calc.py"]
+        ids_after = set(svc.col.get(where={"path": "calc.py"}, include=[])["ids"])
+        assert ids_before <= ids_after and len(ids_after) == len(ids_before) + 1, (ids_before, ids_after)
+        (target / "calc.py").write_text(PY + "\ndef mul(a, b):\n    return a * b\n")
+        svc.update_diff()
+        assert {f["path"]: f["chunks"] for f in svc.status()["files"]}["calc.py"] == 6
+
         # retrieval: "adds two numbers" sorgusu add chunk'ını döndürmeli
         q = svc.col.query(query_texts=["adds two numbers"],
                           n_results=3, where={"kind": "function"})
