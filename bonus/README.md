@@ -2,7 +2,7 @@
 
 ## Uygulanan bonuslar
 
-- **Tam yeniden indeksleme:** `POST /reindex` ve `POST /api/reindex` (`reindex.py`).
+- **Tam yeniden indeksleme:** `POST /reindex` (`reindex.py`).
 - **Dry-run:** `POST /patch` isteğinde `{"dry_run": true}`; diske dokunmadan patch ve diff önizlemesi (`dryrun.py`).
 - **Visual diff:** dry-run ve başarılı patch yanıtlarında dosya bazlı unified diff (`diffwork.py`).
 

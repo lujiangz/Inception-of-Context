@@ -20,7 +20,7 @@ def run_dry_run(svc, intent: str, max_iter: int | None = None, k: int = 8) -> di
         a = {"n": i, "generation": {"ok": False}, "sanity": None,
              "apply": None, "validation": None, "rolled_back": False}
         try:
-            patch = pl._call_generate(
+            patch = pl.generate(
                 svc, intent, [x.get("error", "") for x in attempts if x.get("error")], k)
             a["generation"] = {"ok": True, "patch": patch, "summary": patch.get("summary")}
         except Exception as exc:
@@ -38,13 +38,13 @@ def run_dry_run(svc, intent: str, max_iter: int | None = None, k: int = 8) -> di
                 attempts.append(a)
                 continue
             a["sanity"] = {"ok": True}
-            snap = pl.snapshot_files(svc, patch)  # yalnız okuma — diske yazım yok
+            diffs = file_diffs(patch, svc.target)  # yalnız okuma — diske yazım yok
 
         a["apply"] = {"ok": True, "dry_run": True}
         a["ms"] = round((time.time() - t0) * 1000)
         attempts.append(a)
         return {"intent": intent, "status": "dry_run", "model": pl.PATCH_MODEL,
-                "attempts": attempts, "diffs": file_diffs(svc, patch, snap),
+                "attempts": attempts, "diffs": diffs,
                 "final_patch": patch}
 
     return {"intent": intent, "status": "dry_run_failed", "model": pl.PATCH_MODEL,

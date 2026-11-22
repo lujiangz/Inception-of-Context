@@ -6,7 +6,6 @@ Rollback döngü başındaki hedefi **birebir** geri koyar (hedef ağacın tam s
 """
 import ast
 from contextlib import nullcontext
-import inspect
 import json
 import os
 import re
@@ -175,20 +174,6 @@ def sanity_check(svc, patch: dict) -> str | None:
 
 
 # ----------------------------------------------------------------- apply
-def snapshot_files(svc, patch: dict) -> dict:
-    """Dokunulacak her dosyanın loop-başı durumunun birebir kopyası (yoksa None)."""
-    snap = {}
-    for f in patch["files"]:
-        if f["path"] in snap:
-            continue
-        p = svc.target / f["path"]
-        try:
-            snap[f["path"]] = p.read_bytes()
-        except FileNotFoundError:
-            snap[f["path"]] = None
-    return snap
-
-
 def _db_inside_target(svc) -> Path | None:
     db_path = getattr(svc, "db_path", None)
     if db_path and Path(db_path).resolve().is_relative_to(svc.target):
@@ -452,14 +437,6 @@ def generate(svc, intent: str, history: list, k: int = 8) -> dict:
         return _extract_json(raw2)
 
 
-def _call_generate(svc, intent: str, history: list, k: int) -> dict:
-    params = list(inspect.signature(generate).parameters.values())
-    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
-    if has_varargs or len(params) >= 4:
-        return generate(svc, intent, history, k)
-    return generate(svc, intent, history)
-
-
 # ----------------------------------------------------------------- döngü
 def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER, k: int = 8) -> dict:
     """Zorunlu akış: üret → sanity → atomik apply → validate → sessiz reindex (veya rollback).
@@ -467,7 +444,6 @@ def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER, k: int = 8) -> di
     max_iter = max(1, min(int(max_iter), MAX_ITER))
     k = max(1, min(int(k), 20))
     attempts = []
-    diff_snap = {}
     lock = getattr(svc, "lock", None) or nullcontext()
     dirty = getattr(svc, "dirty", None)
     with lock:
@@ -478,7 +454,7 @@ def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER, k: int = 8) -> di
             a = {"n": i, "generation": {"ok": False}, "sanity": None,
                  "apply": None, "validation": None, "rolled_back": False}
             try:
-                patch = _call_generate(
+                patch = generate(
                     svc, intent,
                     [x.get("error", "") for x in attempts if x.get("error")], k)
                 a["generation"] = {"ok": True, "patch": patch, "summary": patch.get("summary")}
@@ -507,8 +483,6 @@ def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER, k: int = 8) -> di
                     attempts.append(a)
                     continue
 
-                diff_snap.update({r: v for r, v in snapshot_files(svc, patch).items()
-                                  if r not in diff_snap})
                 try:
                     apply_patch(svc, patch)
                     a["apply"] = {"ok": True}
@@ -538,7 +512,7 @@ def run_patch_loop(svc, intent: str, max_iter: int = MAX_ITER, k: int = 8) -> di
                            "attempts": attempts, "final_patch": patch}
                     try:  # bonus/diffwork varsa applied yanıta visual-diff verisi eklenir
                         from bonus.diffwork import attach_diffs
-                        attach_diffs(res, svc, patch, diff_snap)
+                        attach_diffs(res, patch, backup)
                     except ImportError:
                         pass
                     return res

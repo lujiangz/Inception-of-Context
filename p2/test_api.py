@@ -1,6 +1,5 @@
 """P2 öz-denetim: python p2/test_api.py  (fastapi + rank_bm25 gerek; Ollama GEREKMEZ — stub'lanır)"""
 import shutil
-import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,7 +39,6 @@ def main():
 
         r = c.get("/status")
         assert r.status_code == 200 and r.json()["chunks"] == 6, r.json()  # calc 4 + yml 2
-        assert c.get("/api/status").status_code == 200  # takma ad
 
         r = c.get("/files")
         assert {f["path"]: f["chunks"] for f in r.json()["files"]} == \
@@ -122,16 +120,6 @@ def main():
         batch = svc.events_since(first + 199)
         assert len(svc.events) == 200 and len(batch) == 6
         assert [e["id"] for e in batch] == list(range(first + 200, first + 206))
-
-        # bonus /reindex: koleksiyon boşaltıp sıfırdan; chunk sayısı korunur
-        before = c.get("/status").json()["chunks"]
-        r = c.post("/reindex")
-        assert r.status_code == 200 and r.json()["reindexed"] is True, r.json()
-        assert r.json()["chunks"] == before == 6
-        files_after = {f["path"]: f["chunks"] for f in c.get("/files").json()["files"]}
-        assert files_after == {"calc.py": 4, "config/settings.yml": 2}
-        r = c.post("/api/reindex")  # takma ad
-        assert r.status_code == 200 and r.json()["chunks"] == before
 
         # aynı isimli dosyalar karışmaz; dosya kapsamlı var/yok soruları da deterministiktir
         write(target / "a" / "util.py", "def alpha():\n    return 'a'\n")

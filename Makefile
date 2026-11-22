@@ -1,4 +1,4 @@
-.PHONY: up down down-all status index watch dashboard api patch test tests test-p1 test-p2 test-p3 test-bonus ollama clean
+.PHONY: up down status ollama test clean
 
 # .venv varsa otomatik kullan (elle PYTHON=... geçmeye gerek yok)
 VENV_PY := $(wildcard .venv/bin/python)
@@ -14,9 +14,9 @@ up:
 	@echo " durum/ports     : make status"
 	@echo "========================================================"
 
-status: ## container durumu + port sağlık kontrolü
+status:
 	docker compose ps
-	@curl -s -m 5 localhost:8050/api/status -o /dev/null -w " API   :8050  → HTTP %{http_code}\n" || true
+	@curl -s -m 5 localhost:8050/status -o /dev/null -w " API   :8050  → HTTP %{http_code}\n" || true
 	@docker compose exec -T ollama ollama list 2>/dev/null | tail -n +2 | awk '{print " model : "$$1" ("$$2")"}'
 
 ollama:
@@ -34,4 +34,4 @@ test:
 	$(PYTHON) bonus/test_bonus.py
 
 clean: 
-	rm -rf demo/tasks.json demo/*.ioc.del demo/*.ioc.tmp
+	rm -rf demo/tasks.json demo/*.ioc.tmp
