@@ -1,4 +1,4 @@
-.PHONY: up down status ollama test clean
+.PHONY: up down down-all status ollama test clean
 
 # .venv varsa otomatik kullan (elle PYTHON=... geçmeye gerek yok)
 VENV_PY := $(wildcard .venv/bin/python)
@@ -25,6 +25,9 @@ ollama:
 	docker compose exec -T ollama sh -c 'ollama list | grep -q "^qwen2.5-coder:3b" || ollama pull qwen2.5-coder:3b'
 
 down:
+	docker compose down
+
+down-all:
 	docker compose down -v
 
 test:

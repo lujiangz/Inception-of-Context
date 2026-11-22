@@ -27,7 +27,8 @@ retrieval/sembol modülünü kullanır (API sunucusunun ayakta olması gerekmez)
 ```bash
 make up           # ioc (8050) + ollama (11435) + model kontrolü/çekimi
 make status       # container durumları + port sağlığı + yüklü modeller
-make down         # container'ları ve volume'ları kapatır/kaldırır
+make down         # container'ları kapatır (model ve cache volume'ları korunur)
+make down-all     # container'ları ve volume'ları (modeller + cache) tamamen siler
 ```
 
 - İlk `make up` sırasında `Dockerfile` imajı kurulur ve `qwen2.5:3b` ile `qwen2.5-coder:3b`
