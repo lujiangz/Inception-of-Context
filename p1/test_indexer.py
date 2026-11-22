@@ -1,6 +1,5 @@
 """P1 öz-denetim: python p1/test_indexer.py  (chromadb + watchdog gerekir)"""
 import shutil
-import sys
 import tempfile
 from pathlib import Path
 

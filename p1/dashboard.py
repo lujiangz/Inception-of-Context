@@ -156,8 +156,8 @@ document.querySelectorAll('#topnav a').forEach(a=>{
   a.addEventListener('click',()=>showPage(a.dataset.page));
 });
 const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-fetch('/api/status').then(r=>r.json()).then(render).catch(()=>{});
-setInterval(()=>fetch('/api/status').then(r=>r.json()).then(render).catch(()=>{}), 5000);
+fetch('/status').then(r=>r.json()).then(render).catch(()=>{});
+setInterval(()=>fetch('/status').then(r=>r.json()).then(render).catch(()=>{}), 5000);
 function render(st){
   window._lastFiles = st.files || [];
   const tile=(k,v)=>'<div class="stat"><span class="muted">'+esc(k)+'</span><b>'+esc(v)+'</b></div>';
@@ -193,8 +193,8 @@ async function openFile(path){
   document.getElementById('fmeta').textContent = 'yükleniyor...';
   try{
     const [fr, cr] = await Promise.all([
-      fetch('/api/file?path='+encodeURIComponent(path)),
-      fetch('/api/chunks?path='+encodeURIComponent(path)+'&size=500')
+      fetch('/file?path='+encodeURIComponent(path)),
+      fetch('/chunks?path='+encodeURIComponent(path)+'&size=500')
     ]);
     if(!fr.ok || !cr.ok){
       document.getElementById('fcode').innerHTML='<div style="padding:8px 12px" class="tag fail">Dosya okunamadı</div>';
@@ -230,14 +230,14 @@ async function openFile(path){
     document.getElementById('fcode').innerHTML='<div style="padding:8px 12px" class="tag fail">'+esc(e)+'</div>';
   }
 }
-const es = new EventSource('/api/events');
+const es = new EventSource('/events');
 es.onmessage = m => {
   if (!m.data) return;
   const e = JSON.parse(m.data);
   if (e.id && seenEventIds.has(e.id)) return;
   if (e.id) seenEventIds.add(e.id);
   addEvent(e);
-  fetch('/api/status').then(r=>r.json()).then(render).catch(()=>{});
+  fetch('/status').then(r=>r.json()).then(render).catch(()=>{});
   if (currentFile && e.path === currentFile && document.getElementById('page_files').style.display !== 'none') {
     openFile(currentFile);
   }
@@ -261,7 +261,7 @@ async function runAsk(){
   const out=document.getElementById('out');
   out.innerHTML='<span class="muted">'+(only?'retrieval çalışıyor...':'model düşünüyor (lokal, birkaç sn)...')+'</span>';
   try{
-    const r=await fetch(only?'/api/context':'/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},
+    const r=await fetch(only?'/context':'/ask',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({intent,k,file})});
     if(!r.ok){ out.innerHTML='<span class="tag deleted">'+esc(await r.text())+'</span>'; return; }
     const d=await r.json();
@@ -292,7 +292,7 @@ async function runPatch(){
   out.innerHTML='<span class="muted">'+(dry?'dry-run önizlemesi':'döngü çalışıyor: üret/uygula/valide')+
     ' (k='+k+', max='+max_attempts+', lokal model)...</span>';
   try{
-    const r=await fetch('/api/patch',{method:'POST',headers:{'Content-Type':'application/json'},
+    const r=await fetch('/patch',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({intent,k,max_attempts,dry_run:dry})});
     if(!r.ok){ out.innerHTML='<span class="tag deleted">'+esc(await r.text())+'</span>'; return; }
     const d=await r.json();
@@ -337,7 +337,7 @@ async function runPatch(){
       (diffs?'<h3>visual diff</h3>'+diffs:'')+
       '<h3>final patch (JSON)</h3><div class="ans"><pre>'+
       (d.final_patch?esc(JSON.stringify(d.final_patch,null,2)):'(yok — rollback yapıldı)')+'</pre></div>';
-    fetch('/api/status').then(r=>r.json()).then(render).catch(()=>{});
+    fetch('/status').then(r=>r.json()).then(render).catch(()=>{});
   }catch(e){ out.innerHTML='<span class="tag deleted">'+esc(e)+'</span>'; }
   finally{ btn.disabled=false; }
 }

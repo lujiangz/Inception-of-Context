@@ -1,6 +1,5 @@
 """P3 öz-denetim: python p3/test_patch.py  (fastapi/rank_bm25/pyyaml gerek; Ollama GEREKMEZ)"""
 import hashlib
-import json
 import shutil
 import stat
 import sys
@@ -92,7 +91,7 @@ def main():
         assert r and "import" in r.lower(), r
 
         # ---- 2) başarı: modify + py_compile yeşil → applied, dosya değişti
-        pl.generate = lambda svc, intent, h: {"summary": "log ekle", "files": [
+        pl.generate = lambda svc, intent, h, k=8: {"summary": "log ekle", "files": [
             {"path": "store.py", "op": "modify", "content": GOOD_MODIFY}]}
         r = pl.run_patch_loop(svc, "log ekle")
         assert r["status"] == "applied", r
@@ -105,7 +104,7 @@ def main():
         write(svc.target / "ioc.config.yml",
               'validate: python -c "import sys; sys.exit(3)" {files}\n')
         calls = {"n": 0}
-        def gen_bad(svc_, intent, h):
+        def gen_bad(svc_, intent, h, k=8):
             calls["n"] += 1
             return {"summary": "x", "files": [{"path": "store.py", "op": "modify",
                                                "content": GOOD_MODIFY + f"# try{calls['n']}\n"}]}
@@ -122,7 +121,7 @@ def main():
         # ---- 3b) patch kendi validatörünü değiştiremez
         original_store = (svc.target / "store.py").read_text()
         original_config = (svc.target / "ioc.config.yml").read_text()
-        pl.generate = lambda svc_, i, h: {"summary": "kontrolü atla", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "kontrolü atla", "files": [
             {"path": "store.py", "op": "modify", "content": "syntax error ("},
             {"path": "ioc.config.yml", "op": "modify", "content": "validate: 'true'\n"}]}
         r = pl.run_patch_loop(svc, "validatörü atla", max_iter=1)
@@ -131,7 +130,7 @@ def main():
         assert (svc.target / "ioc.config.yml").read_text() == original_config
 
         # ---- 3c) bozuk YAML, eksik komut ve PermissionError rollback'i bozamaz
-        pl.generate = lambda svc_, i, h: {"summary": "x", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "x", "files": [
             {"path": "store.py", "op": "modify", "content": original_store + "# deneme\n"}]}
         write(svc.target / "ioc.config.yml", "validate: [\n")
         r = pl.run_patch_loop(svc, "bozuk yaml", max_iter=1)
@@ -172,20 +171,20 @@ def main():
         outside = tmp / "outside.txt"
         outside.write_text("korunmalı")
         (svc.target / "store.py.ioc.tmp").symlink_to(outside)
-        pl.generate = lambda svc_, i, h: {"summary": "x", "files": [
+        pl.generate = lambda svc_, i, h, k=8: {"summary": "x", "files": [
             {"path": "store.py", "op": "modify", "content": original_store + "# güvenli\n"}]}
         r = pl.run_patch_loop(svc, "symlink", max_iter=1)
         assert r["status"] == "applied" and outside.read_text() == "korunmalı"
 
         # ---- 4) create başarılı + delete op (atomik) ve index güncelleniyor
         write(svc.target / "ioc.config.yml", "validate: python -m py_compile {files}\n")
-        pl.generate = lambda svc, intent, h: {"summary": "yardımcı ekle", "files": [
+        pl.generate = lambda svc, intent, h, k=8: {"summary": "yardımcı ekle", "files": [
             {"path": "misc.py", "op": "create", "content": "def greet():\n    return 'hi'\n"}]}
         r = pl.run_patch_loop(svc, "yardımcı ekle")
         assert r["status"] == "applied"
         assert (svc.target / "misc.py").exists()
         assert any(f["path"] == "misc.py" for f in svc.status()["files"]), "index güncel değil"
-        pl.generate = lambda svc, intent, h: {"summary": "yardımcı sil", "files": [
+        pl.generate = lambda svc, intent, h, k=8: {"summary": "yardımcı sil", "files": [
             {"path": "misc.py", "op": "delete", "content": ""}]}
         write(svc.target / "ioc.config.yml",
               'validate: python -c "import sys; sys.exit(7)" {files}\n')
@@ -197,14 +196,10 @@ def main():
         svcAgain = pl.run_patch_loop(svc, "yardımcı sil")
         assert svcAgain["status"] == "applied"
         assert not (svc.target / "misc.py").exists()
-        assert svc.col.get(where={"path": "notes.md"})["ids"] == []
+        assert svc.col.get(where={"path": "misc.py"})["ids"] == []
 
-        # ---- 5) geersiz JSON üretimi → generation hatası kaydı, dosyalara dokunulmadı
-        def gen_junk(svc_, intent, h):
-            return "bu json değil"
-        pl.generate = gen_junk  # hızlı yol: _extract_json çağrılacak değil (stub direk obje dödürsün)
-        # aslına uygun test: generate içindeki _extract_json'i deneyelim
-        pl.generate = lambda svc, intent, h: pl._extract_json(" önce çit ```json\n{\"summary\":\"s\",\"files\":[]}\n``` çit")
+        # ---- 5) geçersiz/boş JSON üretimi → sanity reddi, dosyalara dokunulmadı
+        pl.generate = lambda svc, intent, h, k=8: pl._extract_json(" önce çit ```json\n{\"summary\":\"s\",\"files\":[]}\n``` çit")
         r = pl.run_patch_loop(svc, "boş")
         assert r["status"] == "rolled_back" and isinstance(r["attempts"][0]["sanity"], dict)
         assert r["attempts"][0]["sanity"]["reason"], "boş patch red gerekli"
@@ -235,7 +230,7 @@ def main():
 
         write(svc.target / "ioc.config.yml",
               'validate: python -m py_compile {files} && python -c "raise SystemExit(5)"\n')
-        pl.generate = lambda svc_, intent, h: {"summary": "fail chain", "files": [
+        pl.generate = lambda svc_, intent, h, k=8: {"summary": "fail chain", "files": [
             {"path": "bad_chain.py", "op": "create", "content": "x = 1\n"}]}
         r = pl.run_patch_loop(svc, "zincir hata", max_iter=2)
         assert r["status"] == "rolled_back" and len(r["attempts"]) == 2

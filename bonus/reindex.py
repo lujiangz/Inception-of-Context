@@ -25,5 +25,4 @@ def register_reindex(app, svc):
         return {"reindexed": True, "touched": reindex(svc),
                 "chunks": svc.col.count(), "status": svc.status()}
 
-    for path in ("/reindex", "/api/reindex"):
-        app.post(path)(reindex_route)
+    app.post("/reindex")(reindex_route)

@@ -2,7 +2,7 @@ from pathlib import Path
 import json
 
 DEFAULTS = {"tasks": {}, "next_id": 1}
-TITLE_HELP = "usage: python app.py [list|add <title>|done <id>]"
+
 
 class TaskStore:
     """Küçük bellek-içi görev deposu, json kalıcılığı ile."""
@@ -45,17 +45,3 @@ class TaskStore:
     def list(self, done=None):
         return [{"id": i, **t} for i, t in self.tasks.items()
                 if done is None or t["done"] == done]
-
-    def count(self) -> int:
-        return len(self.tasks)
-
-    def clear(self):
-        '''Tüm görevleri temizler ve dosyayı kaydeder.'''
-        self.tasks.clear()
-        self.next_id = 1
-        self.save()
-
-    def todo_ids(self) -> list:
-        """Görev idsini bir listeye dönüştürün."""
-        return list(self.tasks.keys())
-    

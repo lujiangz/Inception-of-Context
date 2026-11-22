@@ -1,6 +1,6 @@
 """IoC P2: Architect API + RAG (FastAPI).
 Watcher ile aynı süreçte yaşar, aynı ChromaDB koleksiyonunu tek klientla paylaşır.
-Uçlar: /status /files /file /chunks /context /ask /events (P1 uyumluluğu için /api/* takma adları da açık).
+Uçlar: /status /files /file /chunks /context /ask /events /patch.
 """
 import asyncio
 import json
@@ -348,19 +348,16 @@ def build_app(svc: IndexService) -> FastAPI:
             return run_dry_run(svc, q.intent, max_iter=max_iter, k=k)
         return run_patch_loop(svc, q.intent, max_iter=max_iter, k=k)
 
-    # kanonik adlar + P1 uyumlu /api/* takma adları
-    for get in [(index, "/", "/"), (status, "/status", "/api/status"),
-                (files, "/files", "/api/files"), (file_content, "/file", "/api/file"),
-                (chunks, "/chunks", "/api/chunks"), (events, "/events", "/api/events")]:
-        fn, p1, p2 = get
-        app.get(p1)(fn)
-        app.get(p2)(fn)
-    for post in [(context, "/context", "/api/context"), (ask, "/ask", "/api/ask"),
-                 (patch_run, "/patch", "/api/patch")]:
-        fn, p1, p2 = post
-        app.post(p1)(fn)
-        app.post(p2)(fn)
-    try:  # bonus 1: /reindex (+takma ad) — bonus/reindex.py'den gelir
+    app.get("/")(index)
+    app.get("/status")(status)
+    app.get("/files")(files)
+    app.get("/file")(file_content)
+    app.get("/chunks")(chunks)
+    app.get("/events")(events)
+    app.post("/context")(context)
+    app.post("/ask")(ask)
+    app.post("/patch")(patch_run)
+    try:  # bonus 1: /reindex — bonus/reindex.py'den gelir
         from bonus.reindex import register_reindex
         register_reindex(app, svc)
     except ImportError:

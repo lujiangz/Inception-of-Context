@@ -89,7 +89,7 @@ Tekil testleri doğrudan çalıştırmak için:
 
 | Uç | İşlev |
 |---|---|
-| `GET /status` (+`/api/*` takma adları) | indeks durumu, modeller, son event'ler |
+| `GET /status` | indeks durumu, modeller, son event'ler |
 | `GET /files` · `GET /chunks?page=&size=&path=` | dosya listesi / sayfalamalı chunk'lar |
 | `GET /file?path=` | dosya içeriği (yol kaçışı engelli) |
 | `POST /context` | intent → BM25 re-rank'li top-k + similarity |
