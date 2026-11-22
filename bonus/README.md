@@ -9,7 +9,7 @@
 Testler Ollama gerektirmez:
 
 ```bash
-make test-bonus
+make test
 ```
 
 ## Uygulanmayanlar

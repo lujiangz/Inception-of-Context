@@ -1,4 +1,3 @@
-# İNDİRİLEN MODEL AĞIRLIKLARI / EMBEDDING ARŞİVLERSİ / DOLU INDEKS — ASLA COMMIT'E GİRMEZ
 .chromadb/
 .chromadb-docker/
 *.chroma/
@@ -14,7 +13,6 @@ models/
 *.sqlite3
 *.tar.gz
 
-# sanal ortamlar / cache
 .venv/
 venv/
 __pycache__/
@@ -22,7 +20,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 
-# çalışma zamanı kalıntıları
+# runtime kalıntıları
 demo/tasks.json
 *.ioc.tmp
 .DS_Store

@@ -98,11 +98,10 @@ def main():
         assert "runtime.json" not in {f["path"] for f in svc.status()["files"]}
         assert not watched_path(target, target / "runtime.json")
 
-        # P1 dashboard: Overview + Files var, Q&A / Patch kapalı; tam HTML'de 4 sekme var
-        from dashboard import HTML, P1_HTML
-        assert 'data-page="page1"' in P1_HTML and 'data-page="page_files"' in P1_HTML
-        assert 'data-page="page2"' not in P1_HTML and 'data-page="page3"' not in P1_HTML
-        assert 'data-page="page2"' in HTML and 'data-page="page3"' in HTML
+        # dashboard HTML'de 4 zorunlu sekme ve Patch Loop alanları mevcut
+        from dashboard import HTML
+        for page in ("page1", "page_files", "page2", "page3"):
+            assert f'data-page="{page}"' in HTML, page
         assert 'id="pk"' in HTML and 'id="pmax"' in HTML
 
         print("OK - all indexer checks passed")

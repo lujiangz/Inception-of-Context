@@ -9,7 +9,7 @@ cevaplanır; "add a method X" gibi intent'ler yapısal JSON patch'e çevrilip uy
 
 ```
 Inception-of-Context/
-├── p1/     indeksleme + senkronizasyon + dashboard (Overview + Files) → index.py · indexer.py · dashboard.py
+├── p1/     indeksleme + senkronizasyon + dashboard (Overview + Files) → index.py · indexer.py · dashboard.py · test_indexer.py
 ├── p2/     FastAPI Architect API + RAG + BM25 yeniden sıralama        → api.py · server.py · test_api.py
 ├── p3/     patch döngüsü (üret/sanity/uygula/doğrula/geri al)         → patch_loop.py · test_patch.py
 ├── bonus/  uygulanan bonuslar + test ([kapsam](bonus/README.md))      → reindex.py · dryrun.py · diffwork.py · test_bonus.py
@@ -61,6 +61,15 @@ ollama pull qwen2.5-coder:3b       # 1.9 GB — patch üretimi
 make api          # http://localhost:8000 — 4 sekmeli dashboard + PATCH uçları
 make test         # p1+p2+p3+bonus öz-denetimleri (Ollama GEREKMEZ)
 make patch        # CLI: tek intent çalıştırır, JSON sonucunu yazdırır
+make clean        # demo çalışma zamanı kalıntılarını temizler
+```
+
+Tekil testleri doğrudan çalıştırmak için:
+```bash
+.venv/bin/python p1/test_indexer.py
+.venv/bin/python p2/test_api.py
+.venv/bin/python p3/test_patch.py
+.venv/bin/python bonus/test_bonus.py
 ```
 
 Makefile `.venv`'i otomatik bulur; elle `PYTHON=` vermek gerekmez.
@@ -130,9 +139,10 @@ Testler: `make test` (hepsi) · `make test-p1` · `make test-p2` · `make test-p
 ## 5) Hızlı doğrulama
 
 ```bash
-curl -s :PORT/status
-curl -X POST :PORT/ask    -H 'Content-Type: application/json' -d '{"intent":"add fonksiyonu var mi?"}'
-curl -X POST :PORT/patch  -H 'Content-Type: application/json' \
+curl -s http://localhost:8050/status
+curl -X POST http://localhost:8050/ask -H 'Content-Type: application/json' \
+     -d '{"intent":"add fonksiyonu var mi?"}'
+curl -X POST http://localhost:8050/patch -H 'Content-Type: application/json' \
      -d '{"intent":"Add a count() method to TaskStore","dry_run":true}'
 # → dry-run: sanity kontrolünden geçen önizleme + unified diff; diske DOKUNMAZ
 ```
