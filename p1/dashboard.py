@@ -24,7 +24,7 @@ HTML = r"""<!doctype html>
  .stat{background:#171a20;border:1px solid #2a2e35;border-radius:8px;padding:12px 16px;overflow:hidden;text-overflow:ellipsis}
  .stat b{font-size:15px;display:block;word-break:break-all}
  footer{color:#8a929e;font-size:12px;padding:0 24px 24px}
- textarea,input,button,select{font:inherit;background:#0f1115;color:#dcdfe4;
+ textarea,input,button{font:inherit;background:#0f1115;color:#dcdfe4;
    border:1px solid #2a2e35;border-radius:6px}
  input[type=number]{padding:4px 6px;width:58px}
  textarea{width:100%;min-height:64px;padding:8px;box-sizing:border-box}
@@ -101,7 +101,6 @@ HTML = r"""<!doctype html>
      <textarea id="q" placeholder="Soru yaz... ör: add adında bir fonksiyon var mı? / store.py dosyasında hangi fonksiyonlar var? / görev nasıl eklenir?"></textarea>
      <div style="display:flex;gap:12px;align-items:center;margin:10px 0;flex-wrap:wrap">
       <label class="muted">k = <input id="k" type="number" min="1" max="20" value="5"></label>
-      <label class="muted">dosya: <select id="qfile" style="padding:4px"><option value="">(tüm indeks)</option></select></label>
       <label class="muted"><input type="checkbox" id="only" onchange="syncAskBtn()"> sadece retrieval (modele devretmeden)</label>
       <button id="askbtn" onclick="runAsk()">Ask LLM</button>
      </div>
@@ -175,13 +174,6 @@ function render(st){
   document.querySelectorAll('#flist tr.pick').forEach(tr=>{
     tr.onclick=()=>openFile(tr.dataset.p);
   });
-  const sel=document.getElementById('qfile');
-  if(sel && sel.options.length!==st.files.length+1){
-    const prev=sel.value;
-    sel.innerHTML='<option value="">(tüm indeks)</option>'+
-      st.files.map(f=>'<option value="'+esc(f.path)+'">'+esc(f.path)+'</option>').join('');
-    sel.value=prev;
-  }
   (st.events||[]).slice().reverse().forEach(e=>{
     if(e.id && !seenEventIds.has(e.id)){ seenEventIds.add(e.id); addEvent(e); }
   });
@@ -257,12 +249,11 @@ async function runAsk(){
   const intent=document.getElementById('q').value.trim(); if(!intent) return;
   const k=Math.max(1, Math.min(20, parseInt(document.getElementById('k').value||'5')||5));
   const only=document.getElementById('only').checked;
-  const file=document.getElementById('qfile').value||null;
   const out=document.getElementById('out');
   out.innerHTML='<span class="muted">'+(only?'retrieval çalışıyor...':'model düşünüyor (lokal, birkaç sn)...')+'</span>';
   try{
     const r=await fetch(only?'/context':'/ask',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({intent,k,file})});
+      body:JSON.stringify({intent,k})});
     if(!r.ok){ out.innerHTML='<span class="tag deleted">'+esc(await r.text())+'</span>'; return; }
     const d=await r.json();
     const list=(d.results||d.sources||[]);

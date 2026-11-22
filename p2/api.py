@@ -23,12 +23,6 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")  # compose
 ASK_TIMEOUT = 300.0
 
 DEF_RE = re.compile(r"^\s*(?:(?:async\s+)?def\s+(\w+)|class\s+(\w+))")
-NON_PY_DEF_RE = re.compile(
-    r"^\s*(?:(?:export|default|public|private|protected|static|final|abstract|async|pub)\s+)*"
-    r"(?:(?:function|fn)\s+(\w+)|func\s+(?:\([^)]*\)\s*)?(\w+))")
-TYPED_DEF_RE = re.compile(
-    r"^\s*(?:(?:public|private|protected|static|final|abstract|override|suspend)\s+)+"
-    r"(?:[\w$<>\[\],.?]+\s+)+(\w+)\s*\(")
 STOPWORDS = {
     "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by", "from",
     "is", "are", "was", "were", "does", "do", "did", "there", "here", "any", "some",
@@ -67,12 +61,9 @@ def build_symbols(svc):
     for _, (doc, meta) in _corpus(svc).items():
         for n, line in enumerate(doc.splitlines()):
             m = DEF_RE.match(line)
-            is_class = bool(m and m.group(2))
-            if not m:
-                m = NON_PY_DEF_RE.match(line) or TYPED_DEF_RE.match(line)
             if m:
-                name = next(g for g in m.groups() if g)
-                loc = {"path": meta["path"], "kind": "class" if is_class else "function",
+                name = m.group(1) or m.group(2)
+                loc = {"path": meta["path"], "kind": "class" if m.group(2) else "function",
                        "start": meta["start"] + n, "end": meta["start"] + n}
                 if loc not in syms.setdefault(name, []):
                     syms[name].append(loc)
@@ -86,22 +77,18 @@ def _file_matches(path: str, asked: str) -> bool:
     return path == asked or ("/" not in asked and Path(path).name == asked)
 
 
-def retrieve(svc, intent: str, k: int, file: str | None = None):
+def retrieve(svc, intent: str, k: int):
     """ChromaDB kanonik arama + küçük BM25 re-ranker (in-memory).
     Aday havuzu = chroma top-(4k) + sorgu token'ını birebir içeren tüm chunk'lar
     (identifier aramaları semantik aramada kaybolmasın diye). Seçim BM25, gösterim similarity sırasıyla."""
-    full_corpus = _corpus(svc)
-    if not full_corpus:
-        return []
-    corpus = ({i: v for i, v in full_corpus.items() if _file_matches(v[1]["path"], file)}
-              if file else full_corpus)
+    corpus = _corpus(svc)
     if not corpus:
         return []
     k = max(1, min(int(k), 20))
     limit = min(len(corpus), max(4 * k, 20))
-    q = svc.col.query(query_texts=[intent], n_results=len(full_corpus))
-    cand = [i for i in q["ids"][0] if i in corpus][:limit]
-    sim = {i: 1.0 - d for i, d in zip(q["ids"][0], q["distances"][0]) if i in corpus}
+    q = svc.col.query(query_texts=[intent], n_results=len(corpus))
+    cand = q["ids"][0][:limit]
+    sim = {i: 1.0 - d for i, d in zip(q["ids"][0], q["distances"][0])}
     toks = re.findall(r"\w+", intent.lower())
     extra = [i for i, (doc, _) in corpus.items()
              if i not in cand and any(t in doc.lower() for t in toks)]
@@ -169,7 +156,7 @@ def _extract_symbol_name(symbol_query: str, syms: dict) -> str:
     return tokens[0] if tokens else "?"
 
 
-def resolve_deterministic(svc, query: str, file: str | None = None):
+def resolve_deterministic(svc, query: str):
     """Var/yok ve genel/dosya bazlı listeleme soruları model OLMADAN çözülür.
     None dönerse soru RAG'a (retrieve-then-generate) gider."""
     syms = build_symbols(svc)
@@ -177,7 +164,7 @@ def resolve_deterministic(svc, query: str, file: str | None = None):
     tr = _is_tr(query)
 
     mf = FILE_MENTION.search(query)
-    mfile = file or (mf.group(0) if mf else None)
+    mfile = mf.group(0) if mf else None
     if LISTING_Q.search(low):
         hits = {}
         for n, locs in syms.items():
@@ -243,15 +230,13 @@ CONTEXT:
 """
 
 
-def make_context(svc, intent: str, k: int, file: str | None = None):
-    chunks = retrieve(svc, intent, k, file=file)
+def make_context(svc, intent: str, k: int):
+    chunks = retrieve(svc, intent, k)
     syms = build_symbols(svc)
     fact_lines = []
     for n, ls in sorted(syms.items()):
-        filtered = [l for l in ls if not file or _file_matches(l["path"], file)]
-        if filtered:
-            locs = ", ".join(l["path"] + ":" + str(l["start"]) for l in filtered[:2])
-            fact_lines.append("- " + n + " (" + locs + ")")
+        locs = ", ".join(l["path"] + ":" + str(l["start"]) for l in ls[:2])
+        fact_lines.append("- " + n + " (" + locs + ")")
         if len(fact_lines) >= 40:
             break
     facts = "\n".join(fact_lines) or "(boş)"
@@ -265,7 +250,6 @@ def make_context(svc, intent: str, k: int, file: str | None = None):
 class Q(BaseModel):
     intent: str
     k: int = 5
-    file: str | None = None
 
 
 class PatchReq(BaseModel):
@@ -300,13 +284,13 @@ def build_app(svc: IndexService) -> FastAPI:
 
     async def context(q: Q):
         return {"query": q.intent, "k": q.k,
-                "results": retrieve(svc, q.intent, q.k, file=q.file)}
+                "results": retrieve(svc, q.intent, q.k)}
 
     async def ask(q: Q):
-        det = resolve_deterministic(svc, q.intent, q.file)
+        det = resolve_deterministic(svc, q.intent)
         if det:
             return det
-        chunks_list, prompt = make_context(svc, q.intent, q.k, file=q.file)
+        chunks_list, prompt = make_context(svc, q.intent, q.k)
         try:
             answer = _ollama_generate(prompt)
         except Exception as exc:  # ollama kapalıysa net hata
