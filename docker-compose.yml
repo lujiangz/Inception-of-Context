@@ -16,7 +16,7 @@ services:
       IOC_DB_PATH: /app/.chromadb-docker # container kendi indeks kalıcılığı — host .chromadb ile çakışmasın
       ANONYMIZED_TELEMETRY: "False"
     depends_on: [ollama]
-    command: python p2/server.py demo --port 8050
+    #command: python p2/server.py demo --port 8050
 
 volumes:
   ollama:

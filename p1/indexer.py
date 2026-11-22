@@ -23,15 +23,17 @@ BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".pdf", 
               ".pyc", ".class", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4",
               ".mov", ".avi", ".sqlite", ".db", ".onnx", ".safetensors", ".gguf"}
 CONFIG_EXT = {".yml", ".yaml", ".toml", ".ini", ".cfg", ".json"}
-# ponytail: tek geniş regex fallback; diller yüksek Doverolde yakalar, yeterli
+# Python dışı kod dosyalarında fonksiyon/sınıf başlangıçlarını yakalayan fallback regex
 CODE_HEADER_RE = re.compile(
     r"^\s*((?:async\s+)?def\s|class\s|fn\s|func\s|function\s|public\s|static\s|export\s)")
 
 
+# Verilen byte verisinin SHA-256 özetini alıp ilk 16 karakterlik kısa hash'ini döndürür (değişiklik tespiti için).
 def sha16(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
+# Python kodunu AST (soyut sözdizimi ağacı) ile analiz edip modül, sınıf, fonksiyon ve sınıf içi metot chunk'larına ayırır.
 def python_chunks(text: str):
     """AST bazlı: fonksiyon/sınıf/metot chunk'ları (dekoratörler dahil) + modül chunk'ı."""
     try:
@@ -70,6 +72,7 @@ def python_chunks(text: str):
     return sorted(chunks, key=lambda c: (c[1], c[2]))
 
 
+# Python dışı dosyaları (config, JS/Go vb. veya syntax hatalı Python) regex ve girinti/paragraf kurallarıyla mantıksal bloklara böler.
 def regex_chunks(text: str, ext: str):
     """Fallback: config top-level blokları / fonksiyon-sınıf header'ları / boş satır paragrafları."""
     lines = text.splitlines()
@@ -104,12 +107,14 @@ def regex_chunks(text: str, ext: str):
     return out
 
 
+# Dosya uzantısına göre hangi chunker'ın (Python için AST, diğerleri için regex) kullanılacağını seçer.
 def chunk_text(text: str, ext: str):
     if ext == ".py":
         return python_chunks(text)
     return regex_chunks(text, ext)
 
 
+# Dosyanın ilk 4 KB'ında null byte (\0) arayarak binary (ikili) dosya olup olmadığını tespit eder.
 def is_binary(path: Path) -> bool:
     try:
         with path.open("rb") as f:
@@ -118,6 +123,7 @@ def is_binary(path: Path) -> bool:
         return True
 
 
+# Hedef projedeki ioc.config.yml dosyasını okuyup varsa "skip" listesindeki hariç tutulacak dosya adlarını döndürür.
 def _target_skips(target: Path) -> set:
     cfg = target / "ioc.config.yml"
     if not cfg.is_file():
@@ -131,6 +137,7 @@ def _target_skips(target: Path) -> set:
     return {str(x).replace("\\", "/").strip("/") for x in data["skip"] if isinstance(x, str)}
 
 
+# Hedef dizini tarayarak yasaklı klasörleri, gizli/geçici dosyaları ve binary dosyaları eleyip indekslenecek dosyaları üretir.
 def find_files(target: Path):
     skips = _target_skips(target)
     for root, dirs, names in os.walk(target):
@@ -152,6 +159,7 @@ def find_files(target: Path):
 class IndexService:
     """Kalıcı indeks; her güncelleme dosya-başına artımlı (chunk hash + dosya hash)."""
 
+    # ChromaDB bağlantısını, state.json durum dosyasını, olay kuyruğunu ve thread kilidini başlatır.
     def __init__(self, target, db_path=None):
         self.target = Path(target).resolve()
         self.db_path = Path(db_path or os.environ.get("IOC_DB_PATH")
@@ -169,14 +177,17 @@ class IndexService:
         self.event_version = 0
         self.dirty = threading.Event()
 
+    # İndeksleme/silme olaylarını artan bir ID ve saat bilgisiyle canlı aktivite kuyruğuna (self.events) ekler.
     def log(self, kind, path, detail=""):
         self.event_version += 1
         self.events.append({"id": self.event_version, "t": time.strftime("%H:%M:%S"),
                             "kind": kind, "path": path, "detail": detail})
 
+    # SSE (canlı aktivite akışı) için verilen son olay ID'sinden sonra gerçekleşen yeni olayları döndürür.
     def events_since(self, last: int) -> list:
         return [e for e in self.events if e["id"] > last]
 
+    # Tek bir dosyanın hash'ini kontrol eder; dosya değiştiyse sadece o dosyanın eski chunk'larını silip yenilerini ChromaDB'ye ekler.
     def sync_file(self, rel: str, path: Path, silent: bool = False) -> bool:
         with self.lock:
             old = self.state.get(rel)
@@ -195,14 +206,14 @@ class IndexService:
                                 "hash": sha16(c[3].encode())} for c in chunks])
             was = (old or {}).get("chunks", 0)
             self.state[rel] = {"hash": h, "chunks": len(chunks)}
-            if not silent and (was or chunks):
-                self.log("indexed" if was == 0 else "updated", rel,
+            if not silent and (old is None or was or chunks):
+                self.log("indexed" if old is None or was == 0 else "updated", rel,
                          f"{was} -> {len(chunks)} chunk")
             return True
 
+    # Hedef dizindeki tüm dosyaları gezip yalnızca eklenen/değişenleri günceller, silinenleri ChromaDB'den kaldırır (incremental reindex).
     def update_diff(self, silent: bool = False) -> list:
-        """Tek artımlı geçir: yalnız değişen/eklenen dosyalar; silinen dosyanın chunk'ları DB'den düşer.
-        ponytail: tam tarama O(repo) her tur — demo ölçeğinde sorun değil, büyük repoda hash ön-sütunlama gerekir."""
+        """Tek artımlı geçir: yalnız değişen/eklenen dosyalar; silinen dosyanın chunk'ları DB'den düşer."""
         with self.lock:
             files = list(find_files(self.target))
             seen = set()
@@ -222,6 +233,7 @@ class IndexService:
                 self.state_path.write_text(json.dumps(self.state, indent=1, ensure_ascii=False))
             return changed
 
+    # İstenen dosyanın hedef dizin dışına çıkmadığını (path traversal koruması) doğrulayarak metin içeriğini okur.
     def read_file(self, path: str) -> str:
         if not path:
             raise ValueError("geçersiz dosya yolu")
@@ -230,6 +242,7 @@ class IndexService:
             raise ValueError("geçersiz dosya yolu")
         return p.read_text(encoding="utf-8", errors="replace")
 
+    # ChromaDB'deki chunk'ları (isteğe bağlı dosya filtreli ve sayfalamalı olarak) satır sırasına göre döndürür.
     def list_chunks(self, page: int = 1, size: int = 20, path: str | None = None) -> dict:
         with self.lock:
             if path:
@@ -247,10 +260,11 @@ class IndexService:
                             "start": m["start"], "end": m["end"], "text": d}
                            for i, d, m in sel]}
 
+    # Dashboard Overview ve /status ucu için toplam chunk sayısı, dosyalar, modeller ve son olayların özetini üretir.
     def status(self) -> dict:
         with self.lock:
             files = [{"path": r, "chunks": v["chunks"]}
-                     for r, v in sorted(self.state.items()) if v.get("chunks")]
+                     for r, v in sorted(self.state.items())]
             count = self.col.count()
         return {
             "target": str(self.target),
@@ -261,7 +275,8 @@ class IndexService:
             "events": list(self.events)[-50:][::-1],
         }
 
-    def watch(self, poll_seconds: float = 10.0):
+    # Arka planda hem dosya sistemi sinyaliyle (self.dirty) anında hem de 2 saniyede bir polling fallback ile update_diff çalıştırır.
+    def watch(self, poll_seconds: float = 2.0):
         """İzleme döngüsü: fs event'i sinyalinde anında, aksi halde periyodik tarama.
         polling fallback aynı döngüde: Docker bind-mount event düşse bile hash-diff yakalar."""
         self.update_diff()
@@ -280,6 +295,7 @@ class IndexService:
         return t
 
 
+# Watchdog bir dosya olayı yakaladığında bu yolun izlenmesi gereken geçerli bir hedef dosya olup olmadığını kontrol eder.
 def watched_path(target: Path, path) -> bool:
     try:
         rel = Path(path).relative_to(target)
@@ -293,6 +309,7 @@ def watched_path(target: Path, path) -> bool:
             and rel_posix not in skips and rel.name not in skips)
 
 
+# Watchdog Observer'ı başlatır; hedef dizinde geçerli bir dosya değiştiğinde anında nudge (self.dirty.set) tetikler.
 def start_observer(target: Path, nudge):
     """watchdog: fs event'lerini anında nudge'a çevirir. Yoksa saf polling devam eder."""
     try:

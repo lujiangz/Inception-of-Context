@@ -1,11 +1,6 @@
-"""P1 dashboard: Overview + Files sekmeleri (P1 tek başına çalışırken Q&A ve üretim kapalıdır;
-P2/P3 sunucusu aynı şablonu tüm 4 sekmeyle açar). Yalnızca stdlib; harici servis yok."""
-import json
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+"""IoC Dashboard HTML şablonu: Overview, Files, Ask & Retrieve ve Patch Loop sekmeleri."""
 
-_TEMPLATE = r"""<!doctype html>
+HTML = r"""<!doctype html>
 <html><head><meta charset="utf-8"><title>IoC Dashboard</title>
 <style>
  body{font:14px/1.45 -apple-system,sans-serif;margin:0;background:#0f1115;color:#dcdfe4}
@@ -66,7 +61,8 @@ _TEMPLATE = r"""<!doctype html>
  <nav id="topnav">
   <a class="on" data-page="page1">Overview</a>
   <a data-page="page_files">Files</a>
-  __EXTRA_NAV__
+  <a data-page="page2">Ask &amp; Retrieve</a>
+  <a data-page="page3">Patch Loop</a>
  </nav>
  <span class="muted">100% local</span></header>
 <main>
@@ -98,9 +94,54 @@ _TEMPLATE = r"""<!doctype html>
    </div>
   </div>
  </div>
- __EXTRA_PAGES__
+ <div class="page" id="page2" style="display:none">
+  <div class="wrap">
+   <div class="left">
+    <div class="card">
+     <textarea id="q" placeholder="Soru yaz... ör: add adında bir fonksiyon var mı? / store.py dosyasında hangi fonksiyonlar var? / görev nasıl eklenir?"></textarea>
+     <div style="display:flex;gap:12px;align-items:center;margin:10px 0;flex-wrap:wrap">
+      <label class="muted">k = <input id="k" type="number" min="1" max="20" value="5"></label>
+      <label class="muted">dosya: <select id="qfile" style="padding:4px"><option value="">(tüm indeks)</option></select></label>
+      <label class="muted"><input type="checkbox" id="only" onchange="syncAskBtn()"> sadece retrieval (modele devretmeden)</label>
+      <button id="askbtn" onclick="runAsk()">Ask LLM</button>
+     </div>
+     <div id="out"></div>
+    </div>
+   </div>
+   <div class="card right">
+    <h3 style="margin-top:0">Not</h3>
+    <span class="muted">İsim soruları ("X var mı?", "hangi fonksiyonlar var?") sembol
+    tablosundan deterministik cevaplanır — modele devredilmez. Genel sorular retrieve-then-generate
+    (RAG) ile lokal model (Ollama) üzerinden cevaplanır; cevap yalnızca CONTEXT'te bulunan bilgidedir.</span>
+   </div>
+  </div>
+ </div>
+ <div class="page" id="page3" style="display:none">
+  <div class="wrap">
+   <div class="left">
+    <div class="card">
+     <textarea id="pintent" placeholder="Intent yaz... ör: TaskStore'a tüm görevleri silen clear() metodu ekle / app.py'ye --help bilgisi ekle"></textarea>
+     <div style="display:flex;gap:12px;align-items:center;margin:10px 0;flex-wrap:wrap">
+      <label class="muted">k = <input id="pk" type="number" min="1" max="20" value="8"></label>
+      <label class="muted">max attempts = <input id="pmax" type="number" min="1" max="3" value="3"></label>
+      <button id="pbtn" onclick="runPatch()">Run loop</button>
+      <label class="muted"><input type="checkbox" id="pdry"> dry-run (diske dokunma)</label>
+     </div>
+     <div class="muted" style="margin-bottom:8px">üret → sanity → uygula → valide et → (başarısızsa) rollback; en fazla 3 deneme</div>
+     <div id="pout"></div>
+    </div>
+   </div>
+   <div class="card right">
+    <h3 style="margin-top:0">Kurallar</h3>
+    <span class="muted">Patch yapısal JSON'dur (diff/free-text değil). Sert reddetme: marker sızması,
+    var olan dosyayı create, 'None'/'null'/boş içerik, stub gövde, %60 küçültme, &gt;3 dosya.
+    Apply atomik (*.ioc.tmp + os.replace); doğrulama ioc.config.yml komutu; 3 iterasyon sonunda
+    başarısızlık → rollback (birebir eski hedef).</span>
+   </div>
+  </div>
+ </div>
 </main>
-<footer>__FOOTER__</footer>
+<footer>IoC: P1 (Overview + Files) · P2 (Ask &amp; Retrieve) · P3 (Patch Loop).</footer>
 <script>
 let currentFile = null;
 let seenEventIds = new Set();
@@ -141,6 +182,9 @@ function render(st){
       st.files.map(f=>'<option value="'+esc(f.path)+'">'+esc(f.path)+'</option>').join('');
     sel.value=prev;
   }
+  (st.events||[]).slice().reverse().forEach(e=>{
+    if(e.id && !seenEventIds.has(e.id)){ seenEventIds.add(e.id); addEvent(e); }
+  });
 }
 async function openFile(path){
   currentFile = path;
@@ -193,6 +237,7 @@ es.onmessage = m => {
   if (e.id && seenEventIds.has(e.id)) return;
   if (e.id) seenEventIds.add(e.id);
   addEvent(e);
+  fetch('/api/status').then(r=>r.json()).then(render).catch(()=>{});
   if (currentFile && e.path === currentFile && document.getElementById('page_files').style.display !== 'none') {
     openFile(currentFile);
   }
@@ -204,60 +249,7 @@ function addEvent(e){
   const ul = document.getElementById('stream'); ul.prepend(li);
   while (ul.children.length > 200) ul.lastChild.remove();
 }
-__EXTRA_JS__
-</script></body></html>"""
-
-_EXTRA_NAV = """<a data-page="page2">Ask &amp; Retrieve</a>
-  <a data-page="page3">Patch Loop</a>"""
-
-_EXTRA_PAGES = r""" <div class="page" id="page2" style="display:none">
-  <div class="wrap">
-   <div class="left">
-    <div class="card">
-     <textarea id="q" placeholder="Soru yaz... ör: add adında bir fonksiyon var mı? / store.py dosyasında hangi fonksiyonlar var? / görev nasıl eklenir?"></textarea>
-     <div style="display:flex;gap:12px;align-items:center;margin:10px 0;flex-wrap:wrap">
-      <label class="muted">k = <input id="k" type="number" min="1" max="20" value="5"></label>
-      <label class="muted">dosya: <select id="qfile" style="padding:4px"><option value="">(tüm indeks)</option></select></label>
-      <label class="muted"><input type="checkbox" id="only" onchange="syncAskBtn()"> sadece retrieval (modele devretmeden)</label>
-      <button id="askbtn" onclick="runAsk()">Ask LLM</button>
-     </div>
-     <div id="out"></div>
-    </div>
-   </div>
-   <div class="card right">
-    <h3 style="margin-top:0">Not</h3>
-    <span class="muted">İsim soruları ("X var mı?", "hangi fonksiyonlar var?") sembol
-    tablosundan deterministik cevaplanır — modele devredilmez. Genel sorular retrieve-then-generate
-    (RAG) ile lokal model (Ollama) üzerinden cevaplanır; cevap yalnızca CONTEXT'te bulunan bilgidedir.</span>
-   </div>
-  </div>
- </div>
- <div class="page" id="page3" style="display:none">
-  <div class="wrap">
-   <div class="left">
-    <div class="card">
-     <textarea id="pintent" placeholder="Intent yaz... ör: TaskStore'a tüm görevleri silen clear() metodu ekle / app.py'ye --help bilgisi ekle"></textarea>
-     <div style="display:flex;gap:12px;align-items:center;margin:10px 0;flex-wrap:wrap">
-      <label class="muted">k = <input id="pk" type="number" min="1" max="20" value="8"></label>
-      <label class="muted">max attempts = <input id="pmax" type="number" min="1" max="3" value="3"></label>
-      <button id="pbtn" onclick="runPatch()">Run loop</button>
-      <label class="muted"><input type="checkbox" id="pdry"> dry-run (diske dokunma)</label>
-     </div>
-     <div class="muted" style="margin-bottom:8px">üret → sanity → uygula → valide et → (başarısızsa) rollback; en fazla 3 deneme</div>
-     <div id="pout"></div>
-    </div>
-   </div>
-   <div class="card right">
-    <h3 style="margin-top:0">Kurallar</h3>
-    <span class="muted">Patch yapısal JSON'dur (diff/free-text değil). Sert reddetme: marker sızması,
-    var olan dosyayı create, 'None'/'null'/boş içerik, stub gövde, %60 küçültme, &gt;3 dosya.
-    Apply atomik (*.ioc.tmp + os.replace); doğrulama ioc.config.yml komutu; 3 iterasyon sonunda
-    başarısızlık → rollback (birebir eski hedef).</span>
-   </div>
-  </div>
- </div>"""
-
-_EXTRA_JS = r"""function syncAskBtn(){
+function syncAskBtn(){
   const only=document.getElementById('only').checked;
   document.getElementById('askbtn').textContent = only ? 'Retrieve Only' : 'Ask LLM';
 }
@@ -348,108 +340,5 @@ async function runPatch(){
     fetch('/api/status').then(r=>r.json()).then(render).catch(()=>{});
   }catch(e){ out.innerHTML='<span class="tag deleted">'+esc(e)+'</span>'; }
   finally{ btn.disabled=false; }
-}"""
-
-
-def render_html(p1_only: bool = False) -> str:
-    return (_TEMPLATE
-            .replace("__EXTRA_NAV__", "" if p1_only else _EXTRA_NAV)
-            .replace("__EXTRA_PAGES__", "" if p1_only else _EXTRA_PAGES)
-            .replace("__EXTRA_JS__", "" if p1_only else _EXTRA_JS)
-            .replace("__FOOTER__",
-                     "P1: index + sync + Overview & Files (Q&A ve üretim kapalı)."
-                     if p1_only else
-                     "IoC: P1 (Overview + Files) · P2 (Ask & Retrieve) · P3 (Patch Loop)."))
-
-
-HTML = render_html(p1_only=False)
-P1_HTML = render_html(p1_only=True)
-
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a):  # erişim gürültüsünü kapat
-        pass
-
-    def do_GET(self):
-        u = urlparse(self.path)
-        p = u.path
-        qs = parse_qs(u.query)
-        svc = self.server.svc
-        if p == "/":
-            self._send(200, "text/html; charset=utf-8", P1_HTML.encode())
-        elif p in ("/status", "/api/status"):
-            self._send(200, "application/json", json.dumps(svc.status()).encode())
-        elif p in ("/files", "/api/files"):
-            st = svc.status()
-            body = {"target": st["target"], "files": st["files"]}
-            self._send(200, "application/json", json.dumps(body).encode())
-        elif p in ("/file", "/api/file"):
-            rel = (qs.get("path") or [""])[0]
-            try:
-                content = svc.read_file(rel)
-            except ValueError as exc:
-                self._send(400, "application/json", json.dumps({"detail": str(exc)}).encode())
-                return
-            self._send(200, "application/json",
-                       json.dumps({"path": rel, "content": content}).encode())
-        elif p in ("/chunks", "/api/chunks"):
-            rel = (qs.get("path") or [None])[0]
-            try:
-                page = int((qs.get("page") or ["1"])[0])
-                size = int((qs.get("size") or ["20"])[0])
-            except ValueError:
-                page, size = 1, 20
-            self._send(200, "application/json",
-                       json.dumps(svc.list_chunks(page=page, size=size, path=rel)).encode())
-        elif p in ("/events", "/api/events"):
-            self._sse(svc)
-        else:
-            self._send(404, "text/plain", b"not found")
-
-    def _send(self, code, ctype, body):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _sse(self, svc):
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(b": connected\n\n")
-            self.wfile.flush()
-            last = 0
-            ticks = 0
-            while True:
-                evs = svc.events_since(last)
-                if evs:
-                    for e in evs:
-                        self.wfile.write(f"data: {json.dumps(e)}\n\n".encode())
-                    self.wfile.flush()
-                    last = evs[-1]["id"]
-                    ticks = 0
-                else:
-                    ticks += 1
-                    if ticks >= 25:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-                        ticks = 0
-                time.sleep(0.4)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-
-
-def serve(svc, port=8050):
-    from indexer import start_observer
-    start_observer(svc.target, svc.dirty.set)
-    svc.watch()
-    httpd = ThreadingHTTPServer(("", port), Handler)
-    httpd.svc = svc
-    print(f"Dashboard -> http://localhost:{port}  (Ctrl+C to quit)")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("bye")
+}
+</script></body></html>"""
