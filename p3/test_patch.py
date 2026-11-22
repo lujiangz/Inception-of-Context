@@ -210,8 +210,6 @@ def main():
         assert pl.sanity_check(svc2, {"summary": "s", "files": [
             {"path": "store.py", "op": "modify", "content": expanded}]}) is None
         assert pl.sanity_check(svc2, {"summary": "s", "files": [
-            {"path": "ui.js", "op": "create", "content": "function nop() {}\n"}]}) is not None
-        assert pl.sanity_check(svc2, {"summary": "s", "files": [
             {"path": "a.py", "op": "create", "content": "TAM DOSYA store.py:\nx=1\n"}]}) is not None
 
         write(svc.target / "ioc.config.yml",

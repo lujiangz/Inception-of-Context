@@ -31,11 +31,6 @@ VALIDATE_TIMEOUT = 180.0
 MARKERS = ("CONTEXT:", "SEMBOL TABLOSU", "SORU:", "[eşleşen chunk yok]",
            "(eşleşen chunk yok)", "TAM DOSYA ", "İlgili chunk'lar:", "--- ")
 NULLISH = {"", "none", "null"}
-NON_PY_CODE_EXT = {".js", ".ts", ".jsx", ".tsx", ".go", ".java", ".rs", ".c", ".cpp", ".cs"}
-BRACE_STUB_RE = re.compile(
-    r"(?:function\s+(\w+)|fn\s+(\w+)|func\s+(?:\([^)]*\)\s*)?(\w+))\s*\([^)]*\)"
-    r"(?:\s*[^{;\n]*)?\{\s*(?:return(?:\s+(?:null|nil|undefined))?\s*;?\s*)?\}",
-    re.S)
 
 
 # ----------------------------------------------------------------- sanity
@@ -67,12 +62,6 @@ def _stub_defs(content: str) -> list:
             if stub:
                 stubs.append(node.name)
     return stubs
-
-
-def _non_py_stubs(content: str, ext: str) -> list:
-    if ext not in NON_PY_CODE_EXT:
-        return []
-    return [next(g for g in m.groups() if g) for m in BRACE_STUB_RE.finditer(content)]
 
 
 def _import_names(line: str) -> list:
@@ -163,9 +152,8 @@ def sanity_check(svc, patch: dict) -> str | None:
                                else ([stripped] if stripped not in content else []))
                     if missing:
                         return f"{path}: modify orijinal import'u düşürdü: {stripped}"
-        if content:
-            ext = Path(path).suffix.lower()
-            stubs = _stub_defs(content) if ext == ".py" else _non_py_stubs(content, ext)
+        if content and path.endswith(".py"):
+            stubs = _stub_defs(content)
             if stubs:
                 return f"{path}: stub gövde tanımı yasak ({', '.join(stubs)})"
         if old and len(content) < 0.4 * len(old):

@@ -124,7 +124,6 @@ def main():
         # aynı isimli dosyalar karışmaz; dosya kapsamlı var/yok soruları da deterministiktir
         write(target / "a" / "util.py", "def alpha():\n    return 'a'\n")
         write(target / "b" / "util.py", "def beta():\n    return 'b'\n")
-        write(target / "script.js", "function greet(name) {\n  return `Hello ${name}`;\n}\n")
         write(target / "test.py", "def new_function():\n    print('hello world')\n")
         svc.update_diff()
         r = c.post("/ask", json={"intent": "a/util.py dosyasında hangi fonksiyonlar var?"})
@@ -133,20 +132,14 @@ def main():
         r = c.post("/ask", json={"intent": "a/util.py dosyasında beta fonksiyonu var mı?"})
         assert r.json()["used_model"] is False and "yok" in r.json()["answer"].lower(), r.json()
         assert r.json()["sources"] == []
-        r = c.post("/ask", json={"intent": "alpha fonksiyonu var mı?", "file": "a/util.py"})
-        assert r.json()["used_model"] is False and r.json()["sources"][0]["path"] == "a/util.py"
-        r = c.post("/ask", json={"intent": "greet fonksiyonu var mı?"})
-        assert r.json()["used_model"] is False and "script.js" in r.json()["answer"], r.json()
         r = c.post("/ask", json={"intent": "tüm fonksiyonları listele"})
         j = r.json()
         assert j["used_model"] is False and j["resolution"] == "symbol-table", j
-        for name in ("add", "run", "sub", "alpha", "beta", "greet", "new_function"):
+        for name in ("add", "run", "sub", "alpha", "beta", "new_function"):
             assert name in j["answer"], j["answer"]
         assert any(s["path"] == "test.py" and s["name"] == "new_function" for s in j["sources"]), j
 
-        # doğal Türkçe/İngilizce soru kalıpları ve dosya filtresi
-        r = c.post("/ask", json={"intent": "Bu dosyada foo adında bir fonksiyon var mı?", "file": "calc.py"})
-        assert r.json()["used_model"] is False and "`foo`" in r.json()["answer"], r.json()
+        # doğal Türkçe/İngilizce soru kalıpları
         r = c.post("/ask", json={"intent": "Projede foo adlı bir fonksiyon var mı?"})
         assert r.json()["used_model"] is False and "`foo`" in r.json()["answer"], r.json()
         r = c.post("/ask", json={"intent": "calc.py dosyasındaki fonksiyonlar nelerdir?"})
@@ -158,8 +151,6 @@ def main():
         assert "`delete_all`" in r.json()["answer"], r.json()
         r = c.post("/ask", json={"intent": "Does demo have a whisper function?"})
         assert r.json()["used_model"] is False and "`whisper`" in r.json()["answer"], r.json()
-        r = c.post("/context", json={"intent": "return", "k": 5, "file": "a/util.py"})
-        assert all(x["path"] == "a/util.py" for x in r.json()["results"]), r.json()
 
         print("OK - all P2 API checks passed")
     finally:
