@@ -162,8 +162,8 @@ function render(st){
   const tile=(k,v)=>'<div class="stat"><span class="muted">'+esc(k)+'</span><b>'+esc(v)+'</b></div>';
   document.getElementById('stats').innerHTML =
     tile('indexed chunks', st.chunks) + tile('files', st.files.length) +
-    tile('target', st.target) +
-    tile('embedding', (st.embedding_model||'').split(' ')[0]) + tile('LLM', st.llm_model);
+    tile('target', st.target) + tile('embedding', (st.embedding_model||'').split(' ')[0]) +
+    tile('ask model', st.llm_model) + tile('code model', st.code_model);
   document.getElementById('files').innerHTML = st.files.map(x =>
     '<tr class="pick" data-p="'+esc(x.path)+'"><td>'+esc(x.path)+'</td><td class="num">'+x.chunks+'</td></tr>').join('');
   document.querySelectorAll('#files tr.pick').forEach(tr=>{

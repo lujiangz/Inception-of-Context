@@ -70,10 +70,12 @@ def build_symbols(svc):
     return syms
 
 
-def _file_matches(path: str, asked: str) -> bool:
+def _file_matches(path: str, asked: str, target_name: str = "") -> bool:
     path = path.replace("\\", "/")
     asked = asked.replace("\\", "/")
     asked = asked[2:] if asked.startswith("./") else asked
+    if target_name and asked.startswith(target_name + "/"):
+        asked = asked[len(target_name) + 1:]
     return path == asked or ("/" not in asked and Path(path).name == asked)
 
 
@@ -165,10 +167,11 @@ def resolve_deterministic(svc, query: str):
 
     mf = FILE_MENTION.search(query)
     mfile = mf.group(0) if mf else None
+    target_name = getattr(getattr(svc, "target", None), "name", "")
     if LISTING_Q.search(low):
         hits = {}
         for n, locs in syms.items():
-            matched = [l for l in locs if not mfile or _file_matches(l["path"], mfile)]
+            matched = [l for l in locs if not mfile or _file_matches(l["path"], mfile, target_name)]
             if matched:
                 hits[n] = matched
         flat = [dict(l, name=n) for n, locs in hits.items() for l in locs]
@@ -190,7 +193,7 @@ def resolve_deterministic(svc, query: str):
         symbol_query = FILE_MENTION.sub(" ", query) if mfile else query
         name = _extract_symbol_name(symbol_query, syms)
         if name in syms:
-            locs = [l for l in syms[name] if not mfile or _file_matches(l["path"], mfile)]
+            locs = [l for l in syms[name] if not mfile or _file_matches(l["path"], mfile, target_name)]
             if locs:
                 parts = [l["path"] + ":" + str(l["start"]) for l in locs]
                 ans = (f"Evet, `{name}` tanımlı: {', '.join(parts)}" if tr
@@ -265,28 +268,28 @@ def build_app(svc: IndexService) -> FastAPI:
     async def index():
         return HTMLResponse(HTML)
 
-    async def status():
+    def status():
         return svc.status()
 
-    async def files():
+    def files():
         st = svc.status()
         return {"target": st["target"], "files": st["files"]}
 
-    async def file_content(path: str):
+    def file_content(path: str):
         try:
             content = svc.read_file(path)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         return {"path": path, "content": content}
 
-    async def chunks(page: int = 1, size: int = 20, path: str | None = None):
+    def chunks(page: int = 1, size: int = 20, path: str | None = None):
         return svc.list_chunks(page=page, size=size, path=path)
 
-    async def context(q: Q):
+    def context(q: Q):
         return {"query": q.intent, "k": q.k,
                 "results": retrieve(svc, q.intent, q.k)}
 
-    async def ask(q: Q):
+    def ask(q: Q):
         det = resolve_deterministic(svc, q.intent)
         if det:
             return det
@@ -320,7 +323,7 @@ def build_app(svc: IndexService) -> FastAPI:
             gen(), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-    async def patch_run(q: PatchReq):  # P3: üret → sanity → apply → validate → rollback
+    def patch_run(q: PatchReq):  # P3: üret → sanity → apply → validate → rollback
         from p3.patch_loop import run_patch_loop
         k = max(1, min(int(q.k), 20))
         max_iter = max(1, min(int(q.max_attempts), 3))
