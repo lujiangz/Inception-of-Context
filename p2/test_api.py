@@ -38,7 +38,7 @@ def main():
         c = TestClient(app)
 
         r = c.get("/status")
-        assert r.status_code == 200 and r.json()["chunks"] == 6, r.json()  # calc 4 + yml 2
+        assert r.status_code == 200 and r.json()["chunks"] == 6 and r.json().get("code_model"), r.json()  # calc 4 + yml 2
 
         r = c.get("/files")
         assert {f["path"]: f["chunks"] for f in r.json()["files"]} == \
@@ -144,6 +144,10 @@ def main():
         assert r.json()["used_model"] is False and "`foo`" in r.json()["answer"], r.json()
         r = c.post("/ask", json={"intent": "calc.py dosyasındaki fonksiyonlar nelerdir?"})
         assert r.json()["used_model"] is False and "add" in r.json()["answer"], r.json()
+        r = c.post("/ask", json={"intent": "src/calc.py dosyasında hangi fonksiyonlar var?"})
+        assert r.json()["used_model"] is False and "add" in r.json()["answer"], r.json()
+        r = c.post("/ask", json={"intent": "src/a/util.py dosyasında beta fonksiyonu var mı?"})
+        assert r.json()["used_model"] is False and "yok" in r.json()["answer"].lower(), r.json()
         write(target / "list_mod.py", "def list():\n    return []\n")
         svc.update_diff()
         r = c.post("/ask", json={"intent": "In the task list, is there a delete_all function?"})

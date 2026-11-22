@@ -14,7 +14,8 @@ from chromadb.config import Settings
 import yaml
 
 EMBEDDING_MODEL = "all-MiniLM-L6-v2 (chromadb default ONNX)"  # yerel; ilk indirmeden sonra offline
-LLM_MODEL = "qwen2.5:3b"  # Ollama üzerinden lokal; gerçek kullanım P2'de, dashboard'da gösterilir
+LLM_MODEL = "qwen2.5:3b"  # Ollama üzerinden lokal; soru-cevap (P2)
+CODE_MODEL = os.environ.get("IOC_PATCH_MODEL", "qwen2.5-coder:3b")  # patch üretimi (P3)
 
 SKIP_DIRS = {"node_modules", ".git", "dist", "build", "venv", ".venv", "__pycache__",
              ".chromadb", ".pytest_cache", ".mypy_cache", ".idea", ".vscode", "target"}
@@ -272,6 +273,7 @@ class IndexService:
             "files": files,
             "embedding_model": EMBEDDING_MODEL,
             "llm_model": LLM_MODEL,
+            "code_model": CODE_MODEL,
             "events": list(self.events)[-50:][::-1],
         }
 
